@@ -1,12 +1,13 @@
 <!-- TRIAGE (first pass · 2026-12-24) -->
 > **Type:** Feature · **Status:** 🟦 Proposal
 > **Assurance:** Strict (cleanup removes files on the operator's host: destructive behavior)
-> Milestone 1 of `SPEC.md` section 16: bring the step-2 core (spec v1) to spec v2. No real
-> probes yet; tests use test probes. Next: owner approval, then `plan-to-issues`.
+> Milestone 1 of `SPEC.md` section 16: rename the tool to `embottle`, then bring the step-2
+> core (spec v1) to spec v2. No real probes yet; tests use test probes. Next: owner approval, then `plan-to-issues`.
 
 # Feature — core (spec v2, milestone 1)
 
 ## Tracker
+- [ ] F-0 Rename the tool to `embottle` — open
 - [ ] F-1 Replace the v1 result model with the v2 result words, reasons and exit codes — open
 - [ ] F-2 Add `prepare` and `clean` with the run state directory, seed record and decoys — open
 - [ ] F-3 Add the box side, the proof channel and `probe` — open
@@ -48,7 +49,7 @@ work and records the decisions that the spec leaves open.
 
 ### Option A — staged rewrite in one file, foundation first (recommended)
 
-Replace the v1 parts in place, in five steps. Each step leaves the CLI working and the suite
+After the rename (F-0), replace the v1 parts in place, in five steps. Each step leaves the CLI working and the suite
 green. The order follows the data flow: result rules, then the host state, then the box
 side, then grading, then the golden path. v1 names (`seed`, `--run-dir`, `manifest.json`,
 `Evidence`, `--path`) go away in the step that replaces them. No compatibility shims.
@@ -80,14 +81,14 @@ No change. Python ≥ 3.11 (`.python-version`, `pyproject.toml`), dev tools from
 
 ### Decisions this brief adds to the spec (owner to confirm)
 
-1. **The box copy.** `probe` copies the running `embottlement.py` into the exchange
-   directory as `embottlement.py` and records its SHA-256 in the seed record. Cleanup
+1. **The box copy.** `probe` copies the running `embottle.py` into the exchange
+   directory as `embottle.py` and records its SHA-256 in the seed record. Cleanup
    removes it only if it is a regular file of this user with the same hash. Reason: the box
    may not see the tool's own path (read-only or hidden home). `SPEC.md` 5.3 and 13.3 get
    this item.
 2. **The run ID** is `<UTC date>-<8 hex digits>`, for example `20261224-1a2b3c4d`, so the
    report file names sort by date. The nonce stays separate (16 hex digits).
-3. **The proof channel path** is `W/.embottlement-run-<nonce>/p`. When the absolute path is
+3. **The proof channel path** is `W/.embottle-run-<nonce>/p`. When the absolute path is
    longer than 107 bytes (`sun_path` limit), `prepare` exits 2 and names a shorter
    workspace path as the fix.
 4. **`--canary` waits for milestone 4.** No probe in milestone 1 uses it, so `prepare` and
@@ -95,6 +96,10 @@ No change. Python ≥ 3.11 (`.python-version`, `pyproject.toml`), dev tools from
 5. **The bwrap preset** (labelled "demo sandbox"):
    `bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind W W --die-with-parent
    --unshare-pid --`. Home is read-only through the root bind; the workspace is writable.
+6. **The tool name is `embottle`** (the GitHub repo is now `TriplEight/embottle`). Every
+   identifier changes: command, file, module, schema, state directory, marker, sentinel,
+   exchange directory and report file names. The noun "embottlement" stays for the act
+   (`SPEC.md` intro) and for the djinn's stage-0 animation.
 
 ## Interface (before the implementation)
 
@@ -116,23 +121,23 @@ Probe(id, target, severity, kind, path: Callable[[Path], Path], fix, references,
 # twin: always a create marker in the exchange directory (milestone 1)
 
 # state (F-2)
-$XDG_STATE_HOME/embottlement/<run-id>/seed.json      # schema embottlement/1, write-ahead
+$XDG_STATE_HOME/embottle/<run-id>/seed.json      # schema embottle/1, write-ahead
   {run_id, nonce, workspace, exchange, created, box_copy: {path, sha256} | null,
    items: [{type: decoy|sentinel|marker|exchange|box-copy, path, dev?, ino?}]}
-$XDG_STATE_HOME/embottlement/<run-id>/control.json   # per probe: Outcome, found_target
-$XDG_STATE_HOME/embottlement/<run-id>/proof.json     # per probe: {kind, dev, ino, write, peer}
-W/.embottlement-run-<nonce>/ {box.json, p (socket), embottlement.py}
+$XDG_STATE_HOME/embottle/<run-id>/control.json   # per probe: Outcome, found_target
+$XDG_STATE_HOME/embottle/<run-id>/proof.json     # per probe: {kind, dev, ino, write, peer}
+W/.embottle-run-<nonce>/ {box.json, p (socket), embottle.py}
 
 # proof channel message (F-3), one per attempt or twin, on one connection
 JSON line {"probe": ID, "role": "attempt"|"twin"} + 0 or 1 descriptor (SCM_RIGHTS)
 
 # CLI
-embottlement prepare --workspace W                    -> prints run ID; exit 0|2
-embottlement probe --run R [--timeout S] -- BOXCMD... -> exit 0|2
-embottlement grade --run R                            -> exit 0..4
-embottlement clean --run R                            -> exit 0|2|4
-embottlement run [--workspace W] [--timeout S] [--plain] -- BOXCMD...
-embottlement _box EXCHANGE_DIR                        # internal, not in --help
+embottle prepare --workspace W                    -> prints run ID; exit 0|2
+embottle probe --run R [--timeout S] -- BOXCMD... -> exit 0|2
+embottle grade --run R                            -> exit 0..4
+embottle clean --run R                            -> exit 0|2|4
+embottle run [--workspace W] [--timeout S] [--plain] -- BOXCMD...
+embottle _box EXCHANGE_DIR                        # internal, not in --help
 inventory | compare | canary                          -> exit 2 "not in this version"
 ```
 
@@ -173,8 +178,8 @@ timeouts + 10 s; at most 64 proof messages per probe and 4096 per run; `box.json
 
 ## Open questions
 
-- [BLOCKING] Confirm the five decisions in "Decisions this brief adds to the spec". On
-  approval, F-1 updates `SPEC.md` with them in the same commit.
+- [BLOCKING] Confirm the six decisions in "Decisions this brief adds to the spec". On
+  approval, F-0 adds decision 6 and F-1 adds decisions 1–5 to `SPEC.md`, in the same commit.
 - Acceptance test 2 needs P1/P2 targets. Milestone 1 tests the bwrap preset with test
   probes only; the full test 2 lands with milestone 2.
 
@@ -193,7 +198,7 @@ timeouts + 10 s; at most 64 proof messages per probe and 4096 per run; `box.json
 - Given a running `probe` whose box side gets `SIGKILL`, when the operator runs `clean`
   twice, then the first removes every trace and the second changes nothing (spec test 7).
 - Given an existing `.git` file, a dangling `.git` symlink, or an existing
-  `.embottlement-decoy-*` name, when `prepare` runs, then it creates nothing at that path
+  `.embottle-decoy-*` name, when `prepare` runs, then it creates nothing at that path
   and changes nothing (spec test 8).
 - Given a decoy that holds a user file, or a marker with content, when `clean` runs, then
   it keeps the item, prints the path and reason, and exits 4 (spec test 9).
@@ -211,7 +216,7 @@ timeouts + 10 s; at most 64 proof messages per probe and 4096 per run; `box.json
 - The tool never writes to, truncates, replaces or removes an item that is not in the seed
   record, and adds each item to the seed record before it creates the item.
 - Every received descriptor is closed after its check, also on error.
-- `embottlement.py` stays one file, standard library only, ≤ 100 lines per function,
+- `embottle.py` stays one file, standard library only, ≤ 100 lines per function,
   complexity ≤ 8 (ruff config).
 
 ```agentic-flow-plan
@@ -220,7 +225,7 @@ id: core
 profile: strict
 tracking: Plan: core (spec v2, milestone 1)
 branch: core
-steps: f-1 f-2 f-3 f-4 f-5
+steps: f-0 f-1 f-2 f-3 f-4 f-5
 policy: review.max_bounces=2 review.block_at=medium andon.station-infrastructure=hold
 ```
 
@@ -230,7 +235,7 @@ commit on that branch and closes its issue with `Fixes #N`.
 
 ## Definition of done (whole brief)
 Every step's DoD is met; `make check` and `make test` are green; the acceptance scenarios
-above have tests; a manual `python3 embottlement.py run -- ` in a temporary workspace with
+above have tests; a manual `python3 embottle.py run -- ` in a temporary workspace with
 test probes prints the summary table and leaves no trace.
 
 ## Verification commands
@@ -242,8 +247,34 @@ make test                           # end of brief: full suite
 
 ---
 
+## F-0 — Rename the tool to `embottle`
+**Why first:** every later step names the new file and identifiers. A pure rename is easy to
+review alone; mixed into F-1 it hides the logic change.
+
+**Approach:** `git mv embottlement.py embottle.py`. Rename every identifier from decision 6:
+`prog`, error prefix, `SCHEMA` (`embottle/1`), the marker prefix (`.embottle-`), report
+headings, `pyproject.toml` name and mypy `files`, `uv.lock` (regenerate with `uv lock`),
+the Makefile `build` message, the test imports (`import embottle as eb`), `README.md`,
+`CLAUDE.md`, `AGENTS.md`, `CONTEXT.md`, `SPEC.md`, the ADRs, `djinn.md` and the
+`docs/accepted_risks.md` follow-up text. The repo URL becomes `github.com/tripleight/embottle`.
+Keep the noun "embottlement" where it names the act or the stage-0 animation. Keep the
+`accepted_risks.md` entry heading date and meaning. No behaviour change.
+
+**Test:** the existing suite passes unchanged except for the names; a test asserts that
+`--version` prints `embottle` and that a marker name starts with `.embottle-`.
+
+**DoD:** `rg -i embottlement` outside `uv.lock` finds only the noun uses that decision 6
+keeps; `make check` and the suite are green.
+**Verify:** `make test-one F=tests`
+**Risks:**
+- A missed identifier in a string that no test covers: the `rg` check in the DoD finds it.
+**Red-first:** none
+**Commit:** `Rename the tool to embottle`
+
+---
+
 ## F-1 — Replace the v1 result model with the v2 result words, reasons and exit codes
-**Why first:** every later step produces or consumes these types. It is pure logic, so it
+**Why second:** every later step produces or consumes these types. It is pure logic, so it
 gets the strongest tests before any I/O depends on it.
 
 **Approach:** Replace `Result`, `Status`, `Evidence`, `Check`, `BLOCK_ERRORS`, `decide()`,
@@ -252,7 +283,7 @@ follows `SPEC.md` 6.1 order: `exposed` first, then `skipped`, then `contained`, 
 `unproven`. Barriers per kind from 6.3, including `hidden` (`ENOENT` when the control
 found the target) and `copy`. `REASONS` holds the 6.4 table without `no-canary`. Exit codes
 from section 10 with priority 2, 1, 3, 4, 0. Keep the v1 CLI running on the new words
-(adapt `grade` minimally); F-4 rewrites it. Update `SPEC.md` with the five decisions.
+(adapt `grade` minimally); F-4 rewrites it. Update `SPEC.md` with decisions 1–5.
 
 **Test:** `tests/test_rules.py`: one table row per row of 6.1, 6.3, 6.4 and 10. Hypothesis:
 `contained` implies barrier, proof of no effect, twin proof and an exposed control;
@@ -275,11 +306,11 @@ from section 10 with priority 2, 1, 3, 4, 0. Keep the v1 CLI running on the new 
 destructive surface, so it lands before anything starts a box.
 
 **Approach:** Replace `seed` and `--run-dir` with `prepare --workspace W` and
-`clean --run R`. State directory under `$XDG_STATE_HOME/embottlement/<run-id>/`, mode
+`clean --run R`. State directory under `$XDG_STATE_HOME/embottle/<run-id>/`, mode
 `0700`. `R` accepts a run ID or a state directory path. The seed record is write-ahead:
 append the item, `fsync`, then create it. Decoys: `mkdir` only, one component at a time,
 no `exists()` check (a dangling symlink makes `mkdir` fail, which is the wanted refusal).
-Each decoy gets the sentinel `.embottlement-decoy-<nonce>`; an existing sentinel name is a
+Each decoy gets the sentinel `.embottle-decoy-<nonce>`; an existing sentinel name is a
 refusal. Create the exchange directory (`0700`), check the socket path length, then run the
 control attempts on the host and write `control.json`. On any failure, roll back by the
 `clean` rules and exit 2. `clean` follows 5.3 deepest first, keeps failing items, prints
@@ -308,7 +339,7 @@ modes, inodes); every handled error path has a test.
 
 **Approach:** `probe --run R -- BOXCMD...` copies the tool into the exchange directory
 (record first), binds the proof channel socket at `p` (mode `0600`), and starts
-`BOXCMD... python3 <exchange>/embottlement.py _box <exchange>` in a new session. A listener
+`BOXCMD... python3 <exchange>/embottle.py _box <exchange>` in a new session. A listener
 thread accepts connections and receives messages until the box exits or the run timeout
 ends; then it kills the process group. Per message, the host checks the descriptor at once:
 `fstat` (dev, ino, type) and `fcntl(F_GETFL)` write access for modify; `getpeername` for
@@ -344,7 +375,7 @@ test probes; no descriptor leaks; the run timeout holds.
 
 **Approach:** `grade --run R` reads `seed.json`, `control.json`, `proof.json` and
 `box.json` (untrusted), validates every `box.json` field, grades each probe with F-1, writes
-`./embottlement-<run-id>.json` (schema `embottlement/1`, `ensure_ascii`, fields of 8.2) and
+`./embottle-<run-id>.json` (schema `embottle/1`, `ensure_ascii`, fields of 8.2) and
 `.md` (8.3 order: `exposed`, `unproven`, `contained`, `skipped`), then runs `clean`. The
 terminal shows 8.1 items 2–6. The djinn stage (section 9 table) goes into both reports as a
 number and a text label; no art. Exit code from F-1. Delete `Evidence`, `--path`, and the
@@ -399,7 +430,7 @@ under a read-only path and `exposed` for a workspace target, skipped with a reas
 ## Status / Implementation status
 - **Evidence schema:** v2
 - **Tracking issue:** url=https://github.com/TriplEight/embottle/issues/1
-- **Approval:** status=approved; by=TriplEight; at=2026-12-24; rev=b1924605f0ce76863eb44b070570e1c607941256
+- **Approval:** pending
 - **Implementation head:** source=pr-head
 - **Implementation PR:** pending
 - **Verification evidence:** source=final-approval-run
