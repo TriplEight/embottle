@@ -430,7 +430,7 @@ under a read-only path and `exposed` for a workspace target, skipped with a reas
 ## Status / Implementation status
 - **Evidence schema:** v2
 - **Tracking issue:** url=https://github.com/TriplEight/embottle/issues/1
-- **Approval:** status=approved; by=TriplEight; at=2026-12-24; rev=508cea0f8a2cc8df70ecbf33ac020dbdc76886e7
+- **Approval:** status=approved; by=TriplEight; at=2026-12-24; rev=198c41de54985e5703fe9d28dd9f88e2d2985262
 - **Implementation head:** source=pr-head
 - **Implementation PR:** pending
 - **Verification evidence:** source=final-approval-run
