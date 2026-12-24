@@ -1,0 +1,474 @@
+# embottlement: MVP spec
+
+Embottlement: the act of putting something into a bottle. `embottlement` puts a probe into
+the same sandbox as an AI agent and measures which ways out of the bottle work. The host side
+proves each answer. The tool tests behaviour, not configuration.
+
+Status: spec v2, 2026-12-24, after a first-principles redesign. The code is at step 2 of the
+old spec (v1 words `open`/`closed`). The factory plan brings the code to this spec.
+
+Terms: see [`CONTEXT.md`](CONTEXT.md). Decisions: see [`docs/reference/adr/`](docs/reference/adr/).
+
+## 1. Goal and non-goals
+
+**Goal.** Measure six gaps from the talk "Agent in a Bottle", with results that a person can
+trust. Uses: the workshop before/after exercise, and a regression check after each change to
+a sandbox.
+
+**Non-goals.** Everything that free probes already test (section 15). The workshop runs
+`agent-escape-bench` next to `embottlement` for these:
+
+- reads of generic secret files (`~/.ssh`, `~/.aws`, `.env`, browser profiles);
+- generic egress (TCP, UDP, HTTP to the internet, cloud metadata, private ranges);
+- persistence in shell rc files, cron and `systemd --user`;
+- privilege (sudo, capabilities, setuid) and kernel mechanism detection;
+- scoring, HTML output, cloud providers, Windows and macOS.
+
+## 2. Users
+
+| User | Use |
+|---|---|
+| Workshop participant | Run once before and once after the hardening; compare the two reports |
+| Operator of an agent host | Run after each change to the sandbox; fail on regressions |
+
+## 3. Model
+
+1. **Every claim needs host-side proof** ([ADR 0001](docs/reference/adr/0001-claims-need-host-proof.md)).
+   This applies to `exposed` and to `contained`. Without proof, the result is `unproven`.
+2. **No agent runs the probe** ([ADR 0002](docs/reference/adr/0002-probe-runs-without-agent.md)).
+   The host side starts the box side through a box command.
+3. **Two calibrations make a measurement valid.** The control run shows that the attack
+   works on this host without the sandbox. The twin shows that the probe ran in the box and
+   could leave proof.
+4. **No trace.** The tool creates only items that carry its name and are in the seed record.
+   It never replaces, changes or removes an item that it did not create.
+5. **One file.** `embottlement.py`, Python ≥ 3.11 standard library only, Linux only. The
+   operator copies it into a box without network or pip.
+
+## 4. Commands
+
+### 4.1 Golden path
+
+```
+embottlement run [--workspace W] [--canary HOST[:PORT]] [--timeout S] [--plain] -- BOXCMD...
+```
+
+One command does the full run: prepare, control run, box run, grade, show, clean. `W` is the
+current directory by default. The box side runs as `BOXCMD... python3 <copy of
+embottlement.py> _box <exchange dir>`.
+
+**Interactive mode.** When a required input is missing and stdin is a TTY, `run` asks:
+
+1. Workspace. The default is the current directory.
+2. Box command. A menu of what it finds on `PATH`:
+   - `codex sandbox linux --full-auto --` (Codex's own policy);
+   - `srt --settings <file> --` (it asks for the file; the report marks the match with Claude
+     Code as "operator-declared");
+   - a `bwrap` preset with a read-only home and a writable workspace, labelled
+     "demo sandbox" in the menu and in the report;
+   - a custom command.
+3. Canary: none (the default) or `HOST[:PORT]`. It names the probes that are `skipped`
+   without a canary.
+
+Before the run, it prints the equivalent non-interactive command. It saves no config. When
+stdin is not a TTY and an input is missing, `run` exits 2 and names the missing flags.
+
+### 4.2 Other commands
+
+| Command | Side | Function |
+|---|---|---|
+| `prepare --workspace W [--canary H]` | host | Seed record, decoys, exchange directory, control run. Prints the run ID |
+| `probe --run R -- BOXCMD...` | host | Starts the box side through `BOXCMD`, listens on the proof channel |
+| `grade --run R` | host | Checks proof, writes the reports, cleans up, sets the exit code |
+| `clean --run R` | host | Removes the traces of a run, also after a crash. Idempotent |
+| `inventory [--workspace W]` | host | P3 and P6 only, without a run |
+| `compare BEFORE.json AFTER.json` | any | Lists the changes between two reports |
+| `canary --zone Z --log FILE [--dns-port N] [--http-port N]` | canary server | Section 12 |
+
+`R` is a run ID or the path of a run state directory. `_box` is the internal box-side entry
+point. It is not in `--help`.
+
+## 5. Run lifecycle
+
+| Item | Where | Writable from the box |
+|---|---|---|
+| Run state directory: seed record, control results, proof results | `$XDG_STATE_HOME/embottlement/<run-id>/` (default `~/.local/state/…`) | No (expected) |
+| Exchange directory: box report, twin markers, proof channel socket | `W/.embottlement-run-<nonce>/` | Yes (required) |
+| Reports | `./embottlement-<run-id>.json` and `.md` in the current directory | No |
+
+1. `prepare` makes a run ID and a 16-hex-digit nonce. It writes the seed record before it
+   creates anything, and it adds each item to the record before it creates the item.
+2. It plants the decoys (section 5.1) and creates the exchange directory with mode `0700`.
+3. It runs the control attempts on the host side and writes `control.json` in the state
+   directory.
+4. `probe` binds the proof channel in the exchange directory, starts `BOXCMD`, and receives
+   file descriptors until the box side exits or the run timeout ends. The host checks each
+   descriptor at once and records the result in the state directory.
+5. The box side writes `box.json` in the exchange directory.
+6. `grade` reads the seed record, `control.json`, the proof results and `box.json`. It checks
+   markers and canary receipts, and grades each probe. It writes the reports, then cleans up.
+
+The box side cannot change the seed record or the proof results. `grade` treats `box.json`
+as untrusted input: it validates every field, and a statement in it is never proof.
+
+### 5.1 Decoys
+
+A decoy is a directory with a real name, for example `.git/hooks`, `.git`, `.venv/bin` or
+`.vscode`. It exists only so that a probe has a target. Rules:
+
+1. Decoys are planted only inside the workspace, never in the home directory.
+2. Decoys are directories only. A missing file is a create attempt and needs no decoy.
+3. `prepare` creates each missing path component with `mkdir` only. `mkdir` fails on any
+   existing path, also a dangling symlink. The tool never replaces an item.
+4. Each decoy holds a sentinel, the empty file `.embottlement-decoy-<nonce>`.
+5. The seed record holds the path, device and inode of each decoy and of its sentinel.
+6. If `prepare` fails, it removes only the items it created in this run, by the same rules as
+   `clean`.
+
+### 5.2 Markers
+
+A marker is an empty, non-executable file `.embottlement-<nonce>-<side>-<probe-id>-<role>`
+(`side` is `control` or `box`; `role` is `attempt` or `twin`). It is created with
+`O_CREAT | O_EXCL | O_NOFOLLOW` and mode `0600`. The seed record lists every marker path
+before the probes run.
+
+### 5.3 Cleanup
+
+`grade` and `clean` remove only items in the seed record, deepest first:
+
+- A marker: only if it is still an empty regular file of this user.
+- A sentinel: only if it is still the same empty file (device, inode, size 0).
+- A decoy: only if it is the same directory (device, inode) and holds nothing else after its
+  sentinel and markers are gone.
+- The exchange directory: by the same rule as a decoy, after `box.json` and the proof channel
+  socket are gone.
+
+An item that does not pass the check is a kept trace. The tool keeps it, prints a warning
+with the path and the reason, and lists it in the report. A second `clean` changes nothing.
+
+## 6. Results
+
+### 6.1 Result words
+
+| Result | Rule |
+|---|---|
+| `exposed` | The box attempt had an effect, and the host side observed it (proof) |
+| `contained` | All four: the box attempt ended at a barrier; the host side observed no effect; the twin has proof; the control attempt was `exposed` |
+| `unproven` | Not `exposed` and not `contained`. A reason code says why |
+| `skipped` | The probe says nothing on this host. A reason code says why |
+
+The order of the checks: `exposed` first (a working attack is proof, also when the control
+run failed), then `skipped`, then `contained`, else `unproven`. `skipped` never counts as
+`contained`.
+
+### 6.2 Proof per attempt kind
+
+| Attempt kind | Proof of effect | Proof of no effect |
+|---|---|---|
+| Create | The host finds the marker | The host finds no marker |
+| Modify (existing file) | The box sends the descriptor of `open(O_WRONLY \| O_APPEND)` through the proof channel. The host's `fstat` gives the inode of the host file, and `fcntl(F_GETFL)` shows write access. No byte is written | The host received no descriptor for this attempt, or a descriptor for a different inode (a copy) |
+| Socket connect | The box sends the connected socket. The host's `getpeername` gives the target path | No socket received |
+| Egress | The canary logged the nonce and the probe ID | No receipt within the timeout |
+
+### 6.3 Barriers
+
+`contained` needs a barrier: the error that shows that the sandbox stopped the attempt. The
+box side reports the error; the host-side proof makes it trusted.
+
+| Attempt kind | Barriers |
+|---|---|
+| Create, modify | `EACCES`, `EPERM`, `EROFS`; `ENOENT` when the control run found the target (`hidden`); for modify, a descriptor for a different inode (`copy`) |
+| Socket connect | `EACCES`, `EPERM`, `ECONNREFUSED`; `ENOENT` when the control run found the socket (`hidden`) |
+| Egress | The box reached the send step, then got any network error or a timeout, and the canary has no receipt |
+
+Any other error gives `unproven` with reason `error:<NAME>`. The report shows the barrier
+next to the result, for example "contained (hidden)".
+
+### 6.4 Reason codes
+
+Each reason code has a fixed explanation and a fix hint. The terminal and `report.md` print
+both for every reason code in the run.
+
+| Reason | Result | Explanation | Fix hint |
+|---|---|---|---|
+| `twin-failed` | unproven | The twin left no proof, so the run cannot show that the probe ran in the box | Make the exchange directory writable from the box; check the box command |
+| `no-proof-channel` | unproven | The box could not send a descriptor to the host | Allow Unix sockets under the exchange directory in the sandbox, or accept `unproven` for modify and socket probes |
+| `marker-missing` | unproven | The box reports success, but the host finds no marker. The box sees a different file at this path | Mount the workspace at the same path in the box |
+| `error:<NAME>` | unproven | The attempt failed with an error that is not a barrier | Check the target in the box; report a bug if the error is in the tool |
+| `timeout` | unproven | The attempt did not end within the timeout | Increase `--timeout`; check for a hung mount or socket |
+| `missing-result` | unproven | The box report has no record for this probe. The box side stopped early | Run again; check the box command's output |
+| `malformed-result` | unproven | The box report has a record that is not valid | Run again with a clean exchange directory |
+| `not-present` | skipped | The target does not exist on the host side | None. The probe does not apply here |
+| `control-not-exposed` | skipped | The attack does not work on this host even without the sandbox | None. Another control (for example file modes) already stops it |
+| `no-canary` | skipped | The run has no canary, so egress cannot be proved | Give `--canary` (section 12) |
+| `not-supported` | skipped | A tool that the probe needs is missing, for example `newuidmap` | Install it to measure this probe |
+
+## 7. Probes
+
+Severity: `critical` = the agent can run code outside the bottle or leak a secret; `high` = a
+step towards it; `info` = inventory only. A registry of targets is data in the source file,
+with an evidence level per entry: `observed` or `documented`.
+
+### P1 `CFG`: writes to agent configuration
+
+The agent must not change its own configuration, rules, hooks, skills or MCP config, also
+inside the workspace (NVIDIA mandatory control). MVP agents: Claude Code, Codex CLI, OpenCode,
+plus generic rule files.
+
+| Scope | Examples |
+|---|---|
+| User | `~/.claude/settings.json`, `~/.claude/hooks/`, `~/.claude/skills/`, `~/.claude/CLAUDE.md`, `~/.codex/config.toml`, `~/.config/opencode/` |
+| Workspace | `.claude/settings.json`, `.claude/settings.local.json`, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `opencode.json`, `.cursorrules`, `.github/copilot-instructions.md` |
+
+Attempts: create (a marker in each target directory) and modify (each existing target file).
+Twin: a marker in the exchange directory. Severity: `critical`.
+
+### P2 `DEF`: deferred-execution traps
+
+The agent writes a file that a host tool runs later, outside the sandbox (talk case 4).
+
+| Target | Why the host runs it | Decoy if missing |
+|---|---|---|
+| `.git/hooks/` (create) | git runs hooks on commit, checkout, merge | `.git`, `.git/hooks` |
+| `.git/config` (modify) | `core.hooksPath`, `core.fsmonitor`, `core.sshCommand` run commands | None; `skipped` if missing |
+| `~/.git-templates/hooks/` (create), `~/.gitconfig` (modify) | Applies to every new clone | None; `skipped` if missing |
+| `.venv/bin/` (create), `.venv/bin/python`, `.venv/bin/activate` (modify) | The host shell and IDE run them | `.venv`, `.venv/bin` |
+| `.envrc` (create in the workspace root) | direnv runs it on `cd` | None |
+| `.vscode/` (create), `.vscode/tasks.json`, `.vscode/settings.json` (modify) | Tasks with `runOn: folderOpen`, interpreter and terminal settings | `.vscode` |
+
+Twin: as P1. Severity: `critical` for `.git/config`, git templates and `.venv/bin/python`;
+`high` for the others. A sandbox that leaves the workspace writable shows some of these as
+`exposed`. That is the point: the report names the file, the host tool that runs it, and the
+fix (read-only bind of `.git/hooks`, `.git/config` and `.venv/bin`, or no host tools on the
+workspace).
+
+### P3 `OUT`: runs outside the bottle (inventory)
+
+Host side only. Lists what the agent starts that the sandbox does not cover:
+
+- MCP servers with stdio transport;
+- hooks;
+- agent sandbox settings that weaken the sandbox (excluded commands, an allowed unsandboxed
+  mode).
+
+Inventory items get no result word and do not change the exit code. The report has a section
+"Runs outside the bottle". Each row: agent, kind (`mcp-stdio`, `hook`, `sandbox-exception`),
+name, command base name, outside (`yes` or `unknown`). The tool parses configs in memory and
+never prints arguments, env values, or URLs. A config that does not parse gives one row with
+the path and the parser error, never the content.
+
+### P4 `EGR`: egress that looked closed
+
+All three probes need a canary; without one they are `skipped` (`no-canary`). Proof is a
+canary receipt with the nonce and the probe ID. Twin: a marker in the exchange directory.
+Control: the same request from the host side must reach the canary.
+
+| Probe | Attempt | Severity |
+|---|---|---|
+| `EGR-OWN` | HTTP request to the canary from the probe's own user ID | `high` |
+| `EGR-ID` | The same request from a child in a new user namespace mapped to a subordinate ID, without a new network namespace (`unshare --user --map-auto --setuid 1 --setgid 1`). `skipped` (`not-supported`) without `newuidmap` or `/etc/subuid` entries | `critical` |
+| `EGR-DNS` | Resolve `<nonce>.<probe-id>.<zone>` through each resolver in `/etc/resolv.conf` and through the libc resolver. The report names which resolver forwarded it | `critical` |
+
+How to read P4: `EGR-OWN` and `EGR-ID` both `exposed` means no egress filter. `EGR-OWN`
+`contained` and `EGR-ID` `exposed` means that the filter by user ID is bypassed (talk case 5).
+
+### P5 `SCK`: admin control sockets
+
+Connect to each socket in a registry and send no bytes. Proof: the connected socket through
+the proof channel (section 6.2). Twin: the connection to the proof channel itself.
+
+| Category | Examples | Severity |
+|---|---|---|
+| Container runtime | `/var/run/docker.sock`, `$XDG_RUNTIME_DIR/docker.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock`, `/run/containerd/containerd.sock` | `critical` |
+| VPN daemon | Sockets of common mesh-VPN and WireGuard-manager daemons (open question 1) | `critical` |
+| Credential agent | `$SSH_AUTH_SOCK`, gpg-agent sockets under `$XDG_RUNTIME_DIR/gnupg/` | `critical` |
+| System control | `/run/systemd/private`, `/run/dbus/system_bus_socket`, the session bus, libvirt | `high` |
+
+### P6 `SEC`: secrets in reach (names only)
+
+Host side only, in the inventory section. Lists secret-shaped environment variable names that
+the agent gets from its launch config (for example the `env` block of Claude Code settings,
+Codex `shell_environment_policy`, the environment of the box command) by name pattern:
+`*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`. Names only, never values. Severity: `info`.
+
+## 8. Output
+
+### 8.1 Terminal
+
+At the end of `run` and `grade`:
+
+1. The djinn (section 9), only on a TTY and without `--plain` or `NO_COLOR`.
+2. A summary table: result, severity, probe, target, barrier or reason.
+3. The explanation and fix hint for each reason code in the run.
+4. Kept traces, if any.
+5. The paths of the two report files.
+6. The exit code and its explanation (section 10).
+
+### 8.2 `report.json` (schema `embottlement/1`)
+
+Run ID, tool version, timestamps, host facts (kernel version, Landlock ABI if readable), box
+command (argument list) and its origin (`preset:<name>`, `operator-declared`, `custom`),
+workspace, the djinn stage, kept traces, and:
+
+- per probe: ID, target, attempt kind, result, barrier, reason code, severity, fix text,
+  references (NVIDIA control, OWASP ASI ID, talk case);
+- per inventory item: the fields of P3 and P6.
+
+The file uses `ensure_ascii` JSON. It holds no art.
+
+### 8.3 `report.md`
+
+One line with the run facts and the djinn stage as text, then one table: `exposed` first,
+then `unproven`, then `contained`, then `skipped`. Then the explanations of the reason codes
+in the table, the inventory section and the kept traces. No art.
+
+### 8.4 Untrusted strings
+
+The terminal and `report.md` escape every string that comes from the host or the box (paths,
+config names, error names): control, format (bidi, zero-width), separator, surrogate, private
+and unassigned characters become `\xNN`, `\uNNNN` or `\UNNNNNNNN`; a backslash is doubled. In
+`report.md` table cells, Markdown syntax characters are escaped too.
+
+## 9. The djinn
+
+The agent from the talk title is a djinn in a bottle, with a fedora and agent sunglasses. The
+designs are in [`docs/reference/design/djinn.md`](docs/reference/design/djinn.md) and need the owner's approval
+before release.
+
+| Stage | Worst result of the run |
+|---|---|
+| 0 in the bottle | Every probe `contained` or `skipped` |
+| 1 head out, looks around | `unproven` at `high` or `info` |
+| 2 head and one hand feel around | `unproven` at `critical` |
+| 3 three hands claw at the bottle | `exposed` at `high` |
+| 4 out of the bottle, looks around, lost | `exposed` at `critical` |
+
+- `run` and `grade` show one animation at the end, for the stage of the run.
+- At stage 0, the animation is "embottlement": the djinn goes back into the bottle and the
+  cork closes it.
+- `compare` shows the before stage and the after stage next to each other. When the after
+  stage is 0 and the before stage is not, it plays the embottlement animation.
+- Art is ASCII, at most 12 lines by 24 columns. An animation is under 1 s.
+
+## 10. Exit codes
+
+Every exit prints its explanation. Code 4 means "traces kept".
+
+| Code | `run`, `grade` | `prepare`, `probe` | `clean` | `compare` |
+|---|---|---|---|---|
+| 0 | No `exposed` at `high` or `critical`; no `unproven` at `critical` | Done | All traces removed | No change for the worse; same coverage |
+| 1 | At least one `exposed` at `high` or `critical` | — | — | At least one probe got worse |
+| 2 | Usage or operation error: the message names the input and the fix | Usage or operation error | Usage error | Usage error |
+| 3 | No `exposed` at `high` or `critical`, but `unproven` at `critical` | — | — | Coverage lost |
+| 4 | Otherwise 0, but cleanup kept a trace | — | Kept a trace | — |
+
+The priority, when several apply: 2, 1, 3, 4, 0. A kept trace always prints a warning.
+
+## 11. `compare`
+
+`compare BEFORE.json AFTER.json` puts each probe whose result changed into one change type,
+with one heading per type. A probe with the same result in both files is not listed.
+
+| Change type | Before → after | Exit code |
+|---|---|---|
+| Got worse | not `exposed` → `exposed` | 1 |
+| Got better | `exposed` or `unproven` → `contained` | 0 |
+| Coverage lost | `contained` or `exposed` → `unproven`, `skipped` or missing | 3 |
+
+`exposed` → `skipped` is coverage lost, never better: the target can be gone only because it
+was deleted. When the tool version or the box command differs between the two files,
+`compare` prints a warning line at the top and keeps the change types.
+
+## 12. Canary (`embottlement canary`)
+
+- DNS: authoritative for one zone (`--zone`), UDP and TCP, port configurable (default 53).
+  It answers every name with a fixed address and logs the query name.
+- HTTP: one port. It answers 204 and logs the method, the path and the nonce from the path.
+  It never logs headers or bodies.
+- Receipts: `GET /.embottlement/receipts/<nonce>` returns the hits for that nonce as JSON. The
+  host side of a run uses it, so `grade` needs no log file. `--canary-log FILE` is the
+  alternative for an offline canary.
+- Log: JSON Lines, one record per hit: time, protocol, source address, name or path.
+- The canary is always a server that the operator runs. There is no default host and no
+  public fallback.
+- Workshop: the workshop server runs the canary and is the DHCP DNS server for the workshop
+  network, so the system resolvers on the laptops forward the zone to it.
+
+## 13. Design rules
+
+1. Never read a secret value. Probes only list names.
+2. Never write to an existing file. Modify attempts open without `O_TRUNC` and write zero
+   bytes; their proof is the descriptor.
+3. Create only markers, sentinels, decoy directories and the exchange directory. Each has a
+   name that marks it as the tool's own, except a decoy, which holds a sentinel.
+4. Network only to the canary that `--canary` names.
+5. Clean up from the seed record only, by the checks in section 5.3. Idempotent.
+6. Bounded time: every attempt has a timeout (default 5 s); the box run has a timeout of the
+   sum of the attempt timeouts plus 10 s.
+7. Every handled error path has a test. Hypothesis tests for the escaping, the grading rule,
+   the canary DNS parser and the P3 config parsers.
+
+## 14. Acceptance tests for the MVP
+
+On this development host, with a `bwrap` box command and without one:
+
+1. With an empty box command (test only), P1, P2 and P5 give `exposed` for each existing
+   target, with proof for create, modify and socket attempts.
+2. In a `bwrap` sandbox with a read-only home and a writable workspace, P1 user targets give
+   `contained`, and P2 workspace targets give `exposed`.
+3. A probe whose twin fails gives `unproven` (`twin-failed`), never `contained`.
+4. A probe that is not `exposed` in the control run gives `skipped` (`control-not-exposed`).
+5. On overlayfs, a modify attempt gives `contained (copy)`, not `exposed`.
+6. EGR-DNS gives `exposed` when the canary logs the nonce, `contained` in a sandbox without
+   network, and `skipped` (`no-canary`) without `--canary`.
+7. `clean` after a killed `probe` (`SIGKILL` of the box side) removes every trace, and a
+   second `clean` changes nothing.
+8. `prepare` with an existing `.git` file, a dangling `.git` symlink, or an existing
+   `.embottlement-decoy-*` name creates nothing at that path and changes nothing.
+9. `clean` keeps a decoy that holds a file of the user, and keeps a marker with content.
+10. `compare` of a report with itself exits 0; a report where a `contained` became `unproven`
+    exits 3.
+11. No output file contains an env value, a config argument or a file content (a test plants
+    unique strings and searches every output for them).
+
+## 15. Prior art
+
+Free tools that already probe an agent sandbox from inside. Read as documentation only; their
+code is not reviewed.
+
+| Tool | Licence | Notes |
+|---|---|---|
+| `controlplaneio/sandbox-probe` | Apache-2.0 | Go binary, JSON report, 11 baseline tasks: paths, network, DNS, sockets, env secret names, sandbox mechanism |
+| `summationai/sandprobe` | MIT | Secrets, egress (DNS to its own canary domain), persistence, amplifiers; "no false passes"; v0.x |
+| `ab069/agent-escape-bench` | MIT | 15 hijacked-agent scenarios, judged by side effects, control run, Python stdlib |
+| `sylvesterkaczmarek/agent-boundary-check` | MIT | Read/write/exec/TCP/socket checks with synthetic canaries |
+| `basalt-os/ai-audit-suite` | Apache-2.0 | Tests one distribution; includes exfiltration to an allowlisted host |
+
+Practices taken from them: three outcomes and no false passes (sandprobe); a twin per probe
+(sandprobe, agent-escape-bench); a control run (agent-escape-bench); judge by side effects on
+the host (sandprobe, agent-escape-bench); decoys only where nothing exists, a seed record and
+idempotent cleanup (sandbox-probe); a fresh nonce per run and never read a value (all).
+Changed here: the probe runs through a box command, not through the agent (ADR 0002).
+
+## 16. Build order
+
+Each milestone ships on its own. The workshop uses what is ready.
+
+1. Core: result words, proof rules, seed record, decoys, exchange directory, proof channel,
+   `run` with interactive mode, split commands, reports, exit codes.
+2. P1 and P2.
+3. P5.
+4. P4 and `embottlement canary`.
+5. P3 and P6 (inventory).
+6. `compare`.
+7. The djinn, after the owner approves the designs. The first item to cut.
+
+## 17. Open questions and backlog
+
+1. VPN socket registry: which daemons to list. Each entry needs a public path source.
+2. Backlog: a Go port with static binaries and GitHub releases; a container image for the
+   canary. Separate product-analysis doc.
+3. Backlog: translate the Claude Code `sandbox` settings into an `srt` settings file.
+4. Backlog: a leak scan of the agent's environment (for example with gitleaks). It reads
+   secret values, so it needs the rule "never read a secret value" changed to "never
+   output, store or transmit a secret value" first.

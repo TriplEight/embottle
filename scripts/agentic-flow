@@ -1,0 +1,730 @@
+#!/usr/bin/env bash
+# agentic-flow — project-local upgrade surface for adopted harnesses.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  agentic-flow start <plan-id> [--type feature|security] [--base <branch>] [--branch <name>] [--no-fetch]
+  agentic-flow clean <plan-id> [--dry-run] [--no-fetch]
+  agentic-flow handoff <issue> <event> --as <role> [--head <sha>] [--after <seq>] [--body-file <path>]
+  agentic-flow handoff <issue> reconcile [--json] [--check]
+  agentic-flow close-out prep <doc> [--pr <url>] [--dry-run]
+  agentic-flow close-out finish <doc>
+  agentic-flow ship <doc> [--wait-review] [--force-gate]
+  agentic-flow approver-ship <doc> [--check-guard]
+  agentic-flow final-approve <doc> [--body-file <path>]
+  agentic-flow packet <issue> --station executor|reviewer [--json]
+  agentic-flow verify-step <sha> [--doc <doc> --step <id>] [--red-base <sha>] [--force] [--json]
+  agentic-flow brief <doc> <step-id> [--at <sha>] [--analysis]
+  agentic-flow setup
+  agentic-flow roles [--json] | set <station> <cli> [options] | unset|manual <station> [--scope operator|project]
+  agentic-flow config [list] [--json] | get <key> | explain <key> | pin
+  agentic-flow config set <key> <value> [--scope project|operator]
+  agentic-flow config unset <key> [--scope project|operator]
+  agentic-flow config init [--missing] [--print]
+  agentic-flow run <doc> [--once] [--reconcile-only] [--take-over] [--detach] [--wait-human [<max-s>]] [--json]
+  agentic-flow doctor --stations [--station executor|reviewer] [--interactive] [--json]
+  agentic-flow metrics [--plan <id>] [--since <UTC-date>] [--json]
+  agentic-flow approve <doc> --by <login> [--repin]
+  agentic-flow hold clear <doc> <hold-id> [--rebaseline] [--note <text>]
+  agentic-flow token <executor|reviewer|approver> [--check]
+  agentic-flow status [--json]
+  agentic-flow status <plan-id|doc> [--watch [<seconds>]] [--json]
+  agentic-flow diff [--ref <ref>] [--json]
+  agentic-flow upgrade [--ref <ref>] [--force] [--yes]
+  agentic-flow upgrade --merged <path>
+  agentic-flow uninstall [--yes] [--json] [--keep-docs] [--remove-project-state] [--claim-adoption]
+  agentic-flow --help | --version
+
+  run --detach starts a background controller and reports its pid after it takes the lock.
+  run --wait-human waits on resumable holds and escalations (default 86400 seconds, max 604800).
+  --wait-human can be combined with --detach. It conflicts with --once and --reconcile-only.
+  --version reports the adopted project's installed harness stamp.
+EOF
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 2
+}
+
+load_payload_lib() { # <root>
+  local root="$1"
+  [ -f "$root/scripts/lib/payload-apply.sh" ] \
+    || die "payload library not found: scripts/lib/payload-apply.sh"
+  # shellcheck disable=SC1091 # The library is resolved from the adopted project root.
+  . "$root/scripts/lib/payload-apply.sh"
+}
+
+load_local_upstream_lib() { # <adopted-root>; for a PATH alias or an older fetched ref
+  local lib_self_dir
+  if [ -f "$1/scripts/lib/payload-apply.sh" ]; then
+    load_payload_lib "$1"
+  fi
+  if ! declare -F payload_ownership_load >/dev/null; then
+    case ${BASH_SOURCE[0]} in */*) lib_self_dir=${BASH_SOURCE[0]%/*} ;; *) lib_self_dir=. ;; esac
+    load_payload_lib "$lib_self_dir/.."
+  fi
+}
+
+check_project_owned_state() {
+  local dest
+  for dest in "${DESTS[@]}"; do
+    case "$dest" in .agentic-flow-assurance|.agentic-flow-assurance-audit|.agentic-flow-roles)
+      die "assignment/assurance state is project-owned and cannot be a payload destination" ;;
+    esac
+  done
+}
+
+find_root() {
+  # Unlike doctor.sh, this walks from PWD so the CLI works when symlinked onto PATH.
+  # The nearest stamp owns the subtree, preserving monorepo harness boundaries.
+  local dir stop=${1:-/}
+  dir=$(pwd -P)
+  while :; do
+    if [ -f "$dir/.agentic-flow-version" ]; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+    if [ "$dir" = "$stop" ] || [ "$dir" = / ]; then return 1; fi
+    dir=${dir%/*}; dir=${dir:-/}
+  done
+}
+
+read_source_field() { # <root> <line-number> <key>
+  local root="$1" line_no="$2" key="$3"
+  [ -f "$root/.agentic-flow-source" ] || return 0
+  sed -n "${line_no}s/^${key}[[:space:]]*//p" "$root/.agentic-flow-source"
+}
+
+read_applied_source_field() { # <root> <line-number> <key>
+  local root="$1" line_no="$2" key="$3"
+  [ -f "$root/.agentic-flow-source-applied" ] || return 0
+  sed -n "${line_no}s/^${key}[[:space:]]*//p" "$root/.agentic-flow-source-applied"
+}
+
+record_applied_source() { # <root> <origin> <ref>
+  local root="$1" origin="$2" ref="$3"
+  {
+    printf 'origin %s\n' "$origin"
+    printf 'ref %s\n' "$ref"
+  } > "$root/.agentic-flow-source-applied"
+}
+
+adapter_status() { # <root>
+  local root="$1" adapters="" adapter path
+  if [ -f "$root/.agentic-flow-installation" ]; then
+    payload_resolve_installation "$root" "$root/config/payload.tsv"
+    for adapter in claude codex opencode; do
+      if payload_has_word "$adapter" "$PAYLOAD_ACTIVE_SCOPES"; then
+        adapters="${adapters}${adapters:+,}$adapter"
+        [ "$adapter" = codex ] && adapters="$adapters,agents"
+      fi
+    done
+    printf '%s\n' "${adapters:-none}"
+    return
+  fi
+  for adapter in claude:.claude codex:.codex agents:.agents opencode:.opencode; do
+    path=${adapter#*:}
+    if [ -e "$root/$path" ]; then
+      adapters="${adapters}${adapters:+,}${adapter%%:*}"
+    fi
+  done
+  printf '%s\n' "${adapters:-none}"
+}
+
+run_with_timeout() { # <seconds> <command>...
+  local limit="$1" pid elapsed status group_kill=false
+  shift
+  if command -v perl >/dev/null 2>&1; then
+    perl -MPOSIX=setsid -e 'setsid() or die "setsid failed: $!"; exec @ARGV' "$@" &
+    group_kill=true
+  else
+    "$@" &
+  fi
+  pid=$!
+  elapsed=0
+  while kill -0 "$pid" >/dev/null 2>&1; do
+    if [ "$elapsed" -ge "$limit" ]; then
+      if [ "$group_kill" = true ]; then
+        kill -TERM -- "-$pid" >/dev/null 2>&1 || true
+      else
+        kill "$pid" >/dev/null 2>&1 || true
+      fi
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  wait "$pid"
+  status=$?
+  return "$status"
+}
+
+fetch_standard() { # <origin> <ref>
+  local origin="$1" ref="$2" cache parent
+  parent=$(mktemp -d "${TMPDIR:-/tmp}/agentic-flow-fetch.XXXXXX")
+  cache="$parent/source"
+  FETCH_PARENT="$parent"
+  FETCHED_SOURCE="$cache"
+  if ! run_with_timeout "${AGENTIC_FLOW_FETCH_TIMEOUT:-120}" git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$ref" "$origin" "$cache"; then
+    rm -rf "$parent"
+    die "failed to fetch agentic-flow source from $origin at ref $ref"
+  fi
+}
+
+confirm_upgrade() { # <yes>
+  local yes="$1" answer
+  [ "$yes" = true ] && return 0
+  if [ ! -t 0 ]; then
+    die "upgrade writes files; pass --yes to confirm in non-interactive runs"
+  fi
+  printf 'Apply agentic-flow upgrade now? [y/N] ' >&2
+  IFS= read -r answer
+  case "$answer" in
+    y|Y|yes|YES) return 0 ;;
+    *) die "upgrade cancelled" ;;
+  esac
+}
+
+diff_cmd() {
+  local json=false override_ref="" root installed origin ref source available
+  local created=0 same=0 merge=0 overwritten=0 changed=false classification rel dest s d
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --json) json=true; shift ;;
+      --ref)
+        [ "$#" -ge 2 ] || die "--ref requires a value"
+        override_ref="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown diff flag: $1" ;;
+    esac
+  done
+  root=$(find_root) || die "not inside an agentic-flow project (no .agentic-flow-version found)"
+  origin=$(read_source_field "$root" 1 origin)
+  ref=${override_ref:-$(read_source_field "$root" 2 ref)}
+  [ -n "$origin" ] || die "no .agentic-flow-source recorded; back-fill with: printf 'origin <url>\\nref main\\n' > .agentic-flow-source"
+  [ -n "$ref" ] || die ".agentic-flow-source has no ref"
+  installed=$(sed -n '1p' "$root/.agentic-flow-version")
+
+  FETCH_PARENT=""
+  FETCHED_SOURCE=""
+  trap '[ -z "${FETCH_PARENT:-}" ] || rm -rf "$FETCH_PARENT"' EXIT
+  fetch_standard "$origin" "$ref"
+  source="$FETCHED_SOURCE"
+  load_payload_lib "$source"
+  payload_resolve_installation "$root" "$source/config/payload.tsv"
+  payload_load_manifest "$source/config/payload.tsv"
+  PAYLOAD_DST_ROOT="$root"
+  payload_expand_files "$source"
+  check_project_owned_state
+  available=$(payload_compute_version "$source")
+  PAYLOAD_VERSION="$available"
+  PAYLOAD_DRY=true
+  PAYLOAD_FORCE=false
+  PAYLOAD_DST_ROOT="$root"
+  if declare -F payload_upstream_load >/dev/null; then
+    payload_upstream_load "$root" upgrade
+  fi
+
+  [ "$json" = true ] || {
+    echo "agentic-flow diff"
+    echo "source: $origin (ref $ref)"
+    echo "version: $installed -> $available"
+  }
+
+  i=0
+  while [ "$i" -lt "${#FILES[@]}" ]; do
+    rel="${FILES[$i]}"
+    dest="${DESTS[$i]}"
+    i=$((i + 1))
+    payload_is_excluded "$rel" && continue
+    s="$source/$rel"; d="$root/$dest"
+    payload_apply_entry "$s" "$d" dry-run >/dev/null
+    classification="$PAYLOAD_RESULT_CLASSIFICATION"
+    case "$classification" in
+      same|kept)
+        same=$((same + 1))
+        ;;
+      create)
+        created=$((created + 1)); changed=true
+        [ "$json" = true ] || echo "  create      $dest"
+        ;;
+      candidate|pending)
+        merge=$((merge + 1)); changed=true
+        [ "$json" = true ] || echo "  would-merge $dest"
+        ;;
+      overwrite)
+        overwritten=$((overwritten + 1)); changed=true
+        [ "$json" = true ] || echo "  overwrite   $dest"
+        ;;
+    esac
+  done
+
+  if [ "$json" = true ]; then
+    jq -n \
+      --arg source "$origin" --arg ref "$ref" \
+      --arg installed "$installed" --arg available "$available" \
+      --argjson create "$created" --argjson merge "$merge" \
+      --argjson same "$same" --argjson overwrite "$overwritten" \
+      --argjson changed "$changed" \
+      '{source:{origin:$source, ref:$ref}, installed:$installed, available:$available,
+        summary:{create:$create, would_merge:$merge, overwrite:$overwrite, same:$same},
+        changes_available:$changed}'
+  else
+    echo "Summary: $created create, $merge would-merge, $overwritten overwrite, $same same."
+    [ "$changed" = true ] || echo "Already current."
+  fi
+
+  [ "$changed" = false ] || exit 1
+}
+
+validate_bridge() { # return the physical fetch directory
+  local requested="$1" base parent name script_dir src_dir
+  [ -d "$requested" ] && [ ! -L "$requested" ] && [ -O "$requested" ] || return 1
+  base=$(cd "${TMPDIR:-/tmp}" && pwd -P) || return 1
+  parent=$(cd "$(dirname "$requested")" && pwd -P) || return 1
+  name=${requested##*/}
+  [ "$parent" = "$base" ] || return 1
+  case "$name" in agentic-flow-fetch.[a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9]) ;; *) return 1 ;; esac
+  parent="$base/$name"
+  case ${BASH_SOURCE[0]} in */*) src_dir=${BASH_SOURCE[0]%/*} ;; *) src_dir=. ;; esac
+  script_dir=$(cd "${src_dir:-/}" && pwd -P) || return 1
+  [ ! -L "$parent/source" ] && [ ! -L "$parent/source/.git" ] &&
+    [ -f "$parent/source/.git/HEAD" ] && [ -d "$parent/source/.git/objects" ] &&
+    [ "$script_dir" = "$parent/source/scripts" ] &&
+    [ ! -L "${BASH_SOURCE[0]}" ] || return 1
+  printf '%s\n' "$parent"
+}
+
+# shellcheck disable=SC2329 # EXIT trap.
+cleanup_fetch() {
+  [ -z "${FETCH_PARENT:-}" ] || rm -rf -- "$FETCH_PARENT" ||
+    printf 'warning: could not remove upgrade fetch directory %s\n' "$FETCH_PARENT" >&2
+}
+
+upgrade_cmd() {
+  local yes=false force=false override_ref="" root installed origin ref last_origin source available
+  local bridged_from='' confirmed=false bridged=false migrate=false guards_pending=false merged_path=''
+  local walk_available=false
+  # shellcheck disable=SC2034 # The sourced payload library checks the entry protocol.
+  local PAYLOAD_ENTRY=2
+  local created=0 same=0 kept=0 merge=0 overwritten=0 candidate_created=0 candidate_reused=0
+  local classification rel dest s d pending_count apply_mode
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --yes) yes=true; shift ;;
+      --force) force=true; shift ;;
+      --bridged-from)
+        [ "$#" -ge 2 ] && [ -n "$2" ] && [ "$bridged" = false ] || die "invalid --bridged-from"
+        bridged=true; bridged_from="$2"; shift 2 ;;
+      --confirmed) confirmed=true; shift ;;
+      --merged)
+        [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$merged_path" ] || die "--merged requires one path"
+        merged_path="$2"; shift 2 ;;
+      --ref)
+        [ "$#" -ge 2 ] || die "--ref requires a value"
+        override_ref="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown upgrade flag: $1" ;;
+    esac
+  done
+
+  [ "$bridged" = "$confirmed" ] || die "--bridged-from and --confirmed must be paired"
+  FETCH_PARENT=""
+  FETCHED_SOURCE=""
+  if [ "$bridged" = true ]; then
+    FETCH_PARENT=$(validate_bridge "$bridged_from") || die "invalid upgrade fetch directory"
+    FETCHED_SOURCE="$FETCH_PARENT/source"
+  fi
+  trap cleanup_fetch EXIT
+
+  root=$(find_root) || die "not inside an agentic-flow project (no .agentic-flow-version found)"
+  if [ -n "$merged_path" ]; then
+    [ "$force" = false ] && [ -z "$override_ref" ] && [ "$bridged" = false ] \
+      || die "--merged is a standalone operation"
+    load_local_upstream_lib "$root"
+    payload_acknowledge_merge "$root" "$merged_path"
+    return
+  fi
+  origin=$(read_source_field "$root" 1 origin)
+  ref=${override_ref:-$(read_source_field "$root" 2 ref)}
+  [ -n "$origin" ] || die "no .agentic-flow-source recorded; back-fill with: printf 'origin <url>\\nref main\\n' > .agentic-flow-source"
+  [ -n "$ref" ] || die ".agentic-flow-source has no ref"
+  last_origin=$(read_applied_source_field "$root" 1 origin)
+  if [ -n "$last_origin" ] && [ "$last_origin" != "$origin" ] && [ "$force" = false ]; then
+    die ".agentic-flow-source origin changed since the last upgrade; inspect the change and rerun with --force to accept it"
+  fi
+  installed=$(sed -n '1p' "$root/.agentic-flow-version")
+
+  if [ "$bridged" = false ]; then
+    confirm_upgrade "$yes"
+    fetch_standard "$origin" "$ref"
+  fi
+  source="$FETCHED_SOURCE"
+  load_payload_lib "$source"
+  if declare -F payload_walk_candidates >/dev/null; then walk_available=true; fi
+  # An older ref still needs to preserve ownership evidence for this apply.
+  if ! declare -F payload_ownership_load >/dev/null; then
+    load_local_upstream_lib "$root"
+  fi
+  [ ! -f "$source/scripts/lib/guard-migration.sh" ] || migrate=true
+  payload_resolve_installation "$root" "$source/config/payload.tsv"
+  payload_load_manifest "$source/config/payload.tsv"
+  PAYLOAD_DST_ROOT="$root"
+  payload_expand_files "$source"
+  check_project_owned_state
+  available=$(payload_compute_version "$source")
+  # shellcheck disable=SC2034 # Read by payload_apply_entry in the sourced library.
+  PAYLOAD_VERSION="$available"
+  # shellcheck disable=SC2034 # Read by payload_apply_entry in the sourced library.
+  PAYLOAD_DRY=false
+  # shellcheck disable=SC2034 # Read by payload_apply_entry in the sourced library.
+  PAYLOAD_FORCE="$force"
+  # shellcheck disable=SC2034 # Read by payload_apply_entry in the sourced library.
+  PAYLOAD_DST_ROOT="$root"
+  payload_upstream_load "$root" upgrade
+
+  echo "agentic-flow upgrade"
+  echo "source: $origin (ref $ref)"
+  echo "version: $installed -> $available"
+  echo "mode: $([ "$force" = true ] && echo FORCE-overwrite || echo non-destructive)"
+  echo
+
+  local -a hand_only=(.claude/settings.json .codex/hooks.json)
+  i=0
+  while [ "$i" -lt "${#FILES[@]}" ]; do
+    rel="${FILES[$i]}"
+    dest="${DESTS[$i]}"
+    i=$((i + 1))
+    payload_is_excluded "$rel" && continue
+    s="$source/$rel"; d="$root/$dest"
+    apply_mode=apply
+    if [ "$force" = true ]; then
+      apply_mode=force
+      # Existing registrations must survive a failed policy activation, even
+      # when the caller force-overwrites the rest of the payload.
+      if [ "$migrate" = true ]; then
+        case "$dest" in "${hand_only[0]}"|"${hand_only[1]}") apply_mode=apply ;; esac
+      fi
+    fi
+    payload_apply_entry "$s" "$d" "$apply_mode" >/dev/null
+    classification="$PAYLOAD_RESULT_CLASSIFICATION"
+    case "$classification" in
+      same)
+        same=$((same + 1))
+        ;;
+      kept)
+        echo "  kept        $dest"; kept=$((kept + 1))
+        ;;
+      overwrite)
+        echo "  overwrite   $dest"; overwritten=$((overwritten + 1))
+        ;;
+      candidate|pending)
+        if [ "$PAYLOAD_RESULT_CANDIDATE_ACTION" = candidate ]; then
+          candidate_created=$((candidate_created + 1))
+        else
+          candidate_reused=$((candidate_reused + 1))
+        fi
+        echo "  exists →    ${PAYLOAD_RESULT_PATH#"$root"/}   ($PAYLOAD_RESULT_CANDIDATE_ACTION)"
+        merge=$((merge + 1))
+        ;;
+      create)
+        echo "  create      $dest"; created=$((created + 1))
+        ;;
+    esac
+  done
+
+  payload_upstream_write "$root"
+
+  pending_count="$merge"
+  if [ -t 0 ] && [ "$yes" = false ] && [ "$force" = false ] && [ "$confirmed" = false ] &&
+    [ "$walk_available" = true ]; then
+    payload_walk_candidates "$root" "${hand_only[@]}"
+    # The apply counts predate the walk. Use the remaining candidates on disk below.
+    pending_count=0
+  fi
+
+  if ! (
+    # shellcheck disable=SC1091 # Read the config library and registry installed in the project.
+    [ -f "$root/scripts/lib/config.sh" ] && . "$root/scripts/lib/config.sh" &&
+      config_cmd "$root" init --missing
+  ); then
+    echo 'warning: could not initialize missing config keys' >&2
+  fi
+
+  if [ "$migrate" = true ]; then
+    # shellcheck disable=SC1091 # Use the fetched upgrade implementation.
+    . "$source/scripts/lib/guard-migration.sh"
+    migrate_guards "$source" "$root" "$PAYLOAD_ACTIVE_SCOPES" || guards_pending=true
+  fi
+
+  if [ "$force" = false ] && find "$root" -type f -name '*.agentic-new*' -print -quit 2>/dev/null | grep . >/dev/null; then
+    pending_count=1
+  fi
+  if [ "$guards_pending" = true ]; then
+    pending_count=1
+    PAYLOAD_FORCE=false
+  fi
+  if [ "$PAYLOAD_FORCE" = true ] || [ "$pending_count" -eq 0 ]; then
+    payload_write_installation "$root" "$source/config/payload.tsv"
+    record_applied_source "$root" "$origin" "$ref"
+  fi
+  payload_stamp_version "$source" "$root" "$pending_count"
+  if [ "$PAYLOAD_FORCE" = true ] || [ "$pending_count" -eq 0 ]; then
+    echo "  installed   .agentic-flow-version ($available)"
+  else
+    echo "  pending     .agentic-flow-candidate-version ($available)"
+  fi
+
+  echo
+  echo "Summary: $created created, $overwritten overwritten, $merge offered for merge, $same already up to date, $kept kept."
+  if [ "$merge" -gt 0 ]; then
+    echo "         $candidate_created merge candidate(s) created, $candidate_reused already pending."
+  fi
+  echo "Docs index was not run automatically; after reviewing the upgrade, run:"
+  echo "  scripts/docs-index.sh"
+
+  # A hold needs its labels on GitHub. An older kept create-tags.sh exits 2 and is ignored.
+  if [ -x "$root/scripts/create-tags.sh" ] &&
+    grep -q 'github\.com' < <(git -C "$root" config --get-regexp '^remote\..*\.url$' 2>/dev/null); then
+    local label_rc=0 label_report
+    label_report=$(cd "$root" && scripts/create-tags.sh --check 2>/dev/null) || label_rc=$?
+    [ "$label_rc" -ne 1 ] || printf '\nwarning: %s (run scripts/create-tags.sh)\n' "$label_report" >&2
+  fi
+
+  if [ "$pending_count" -gt 0 ] && [ "$force" = false ]; then
+    echo
+    echo "⚠ $pending_count file(s) already existed and differ — installed version was not advanced."
+    echo '  Rerun scripts/agentic-flow upgrade in a terminal to walk the candidates.'
+    echo '  To merge by hand, use scripts/agentic-flow upgrade --merged <path> after each merge.'
+  fi
+}
+
+status_cmd() {
+  local json=false plan='' interval=0 plans root version candidate stack origin ref adapters candidates ignored action_needed=false
+  local status_entry=$0 status_dir
+  if [ -L "$status_entry" ]; then
+    status_entry=$(perl -MCwd=abs_path -e 'print abs_path($ARGV[0]) // ""' "$status_entry")
+    [ -n "$status_entry" ] || die 'cannot resolve the status command path'
+  fi
+  case $status_entry in */*) status_dir=${status_entry%/*} ;; *) status_dir=. ;; esac
+  # shellcheck disable=SC1091
+  . "$status_dir/lib/status.sh"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --json) json=true; shift ;;
+      -h|--help) usage; exit 0 ;;
+      --watch)
+        [ "$interval" = 0 ] || die 'status accepts --watch once'
+        interval=5; shift
+        if [[ "${1:-}" =~ ^[0-9]+$ ]]; then
+          [[ "$1" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$1" -ge 2 ] && [ "$1" -le 300 ] ||
+            die 'status watch interval must be 2–300 seconds'
+          interval=$1; shift
+        fi ;;
+      -*) die "unknown status flag: $1" ;;
+      *) [ -z "$plan" ] && [ -n "$1" ] || die 'status accepts one plan id or doc'; plan=$1; shift ;;
+    esac
+  done
+  if [ "$interval" -gt 0 ]; then
+    [ -n "$plan" ] && [ "$json" = false ] && [ -t 1 ] ||
+      die 'status --watch requires a plan, TTY stdout and text output'
+  fi
+  if [ -n "$plan" ]; then
+    plan_id_valid "$plan" || status_doc_valid "$plan" || die 'status requires a plan id or repository-relative plan doc'
+    status_plan_cmd "$plan" "$json" "$interval"
+    return $?
+  fi
+  root=$(find_root) || die "not inside an agentic-flow project (no .agentic-flow-version found)"
+  version=$(sed -n '1p' "$root/.agentic-flow-version")
+  candidate=$(sed -n '1p' "$root/.agentic-flow-candidate-version" 2>/dev/null || true)
+  stack=$(sed -n '1p' "$root/.agentic-flow-stack" 2>/dev/null || true)
+  origin=$(read_source_field "$root" 1 origin)
+  ref=$(read_source_field "$root" 2 ref)
+  load_payload_lib "$root"
+  adapters=$(adapter_status "$root")
+  candidates=$(find "$root" -type f -name '*.agentic-new*' -print 2>/dev/null | sed "s|^$root/||" | sort)
+  ignored=$(payload_ignored_paths "$root")
+  [ -n "$candidate$candidates$ignored" ] && action_needed=true
+  plans=$(status_summary "$root") || plans='{"items":[],"more":0}'
+
+  if [ "$json" = true ]; then
+    jq -n \
+      --arg root "$root" \
+      --arg installed "$version" \
+      --arg candidate "$candidate" \
+      --arg stack "${stack:-unknown}" \
+      --arg origin "$origin" \
+      --arg ref "$ref" \
+      --arg adapters "$adapters" \
+      --arg candidates "$candidates" \
+      --arg ignored "$ignored" \
+      --argjson action_needed "$action_needed" \
+      --argjson plans "$plans" \
+      '{
+        root: $root,
+        installed: $installed,
+        candidate: (if $candidate == "" then null else $candidate end),
+        stack: $stack,
+        source: (if $origin == "" then null else {origin: $origin, ref: $ref} end),
+        adapters: ($adapters | split(",") | map(select(length > 0))),
+        merge_candidates: ($candidates | split("\n") | map(select(length > 0))),
+        git_ignored_payload: ($ignored | split("\n") | map(select(length > 0))),
+        action_needed: $action_needed,
+        plans: $plans
+      }'
+  else
+    echo "agentic-flow status"
+    echo "root: $root"
+    echo "installed: $version"
+    if [ -n "$candidate" ]; then
+      echo "candidate: $candidate"
+    else
+      echo "candidate: none"
+    fi
+    echo "stack: ${stack:-unknown}"
+    if [ -n "$origin" ]; then
+      echo "source: $origin (ref ${ref:-unknown})"
+    else
+      echo "source: no origin recorded"
+    fi
+    echo "adapters: $adapters"
+    if [ -n "$candidates" ]; then
+      echo "merge candidates:"
+      printf '%s\n' "$candidates" | sed 's/^/  /'
+    else
+      echo "merge candidates: none"
+    fi
+    if [ -n "$ignored" ]; then
+      echo "git-ignored payload paths:"
+      printf '%s\n' "$ignored" | sed 's/^/  /'
+    else
+      echo "git-ignored payload paths: none"
+    fi
+    printf '%s\n' "$plans" | status_jq 'summary_text' -r
+  fi
+
+  [ "$action_needed" = false ] || exit 1
+}
+
+token_cmd() {
+  [ "$#" -ge 1 ] && [ "$#" -le 2 ] || die 'usage: agentic-flow token <role> [--check]'
+  local token_root
+  token_root=$(find_root) || token_root=$(git rev-parse --show-toplevel) || die 'not inside a Git project'
+  # shellcheck disable=SC1091
+  . "$token_root/scripts/lib/identity.sh"
+  identity_token "$token_root" "$@"
+}
+
+version_cmd() {
+  local root
+  root=$(find_root) || die "not inside an agentic-flow project (no .agentic-flow-version found)"
+  sed -n '1p' "$root/.agentic-flow-version"
+}
+
+subcommand="${1:-}"
+case $0 in */*) entry_dir=${0%/*} ;; *) entry_dir=. ;; esac
+# upgrade can overwrite this file while bash is still reading it. Bash parses the whole
+# group, exit included, before running it, so it never reads the replacement's bytes.
+{
+  case "$subcommand" in
+    ""|-h|--help) usage; exit 0 ;;
+    --version) version_cmd ;;
+    start|clean)
+      shift
+      # shellcheck disable=SC1091 # Installed alongside the CLI.
+      . "$entry_dir/lib/start.sh"
+      plan_worktree_cmd "$subcommand" "$@" ;;
+    handoff)
+      shift
+      # shellcheck disable=SC1091 # Installed alongside the CLI.
+      . "$entry_dir/lib/handoff.sh"
+      handoff_cmd "$@" ;;
+    ship|approver-ship|final-approve)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/ship.sh"
+      ship_cmd "$subcommand" "$@" ;;
+    close-out)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/close-out.sh"
+      close_out_cmd "$@" ;;
+    packet)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/packet.sh"
+      packet_cmd "$@" ;;
+    verify-step)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/verify-step.sh"
+      verify_step_cmd "$@" ;;
+    brief)
+      shift
+      # shellcheck disable=SC1091 # Installed alongside the CLI.
+      . "$entry_dir/lib/brief.sh"
+      brief_cmd "$@" ;;
+    setup)
+      shift
+      setup_entry=$(perl -MCwd=abs_path -e 'print abs_path($ARGV[0]) // ""' "$0")
+      [ -n "$setup_entry" ] || die 'cannot resolve the setup command path'
+      case $setup_entry in */*) setup_dir=${setup_entry%/*} ;; *) setup_dir=. ;; esac
+      # shellcheck disable=SC1091 # Installed alongside the resolved CLI.
+      . "$setup_dir/lib/setup.sh"
+      setup_cmd "$setup_entry" "$@" ;;
+    roles)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/roles.sh"
+      roles_cmd "$@" ;;
+    config)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/config.sh"
+      config_root=$(roles_settings_root) || exit 2
+      config_cmd "$config_root" "$@" ;;
+    run)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/controller.sh"
+      controller_cmd "$0" "$@" ;;
+    doctor)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/probe.sh"
+      probe_cmd "$@" ;;
+    metrics)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/ledger.sh"
+      metrics_cmd "$@" ;;
+    approve|hold)
+      shift
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/handoff.sh"
+      # shellcheck disable=SC1091
+      . "$entry_dir/lib/approve.sh"
+      if [ "$subcommand" = approve ]; then approve_cmd "$@"; else hold_cmd "$@"; fi ;;
+    token) shift; token_cmd "$@" ;;
+    status) shift; status_cmd "$@" ;;
+    diff) shift; diff_cmd "$@" ;;
+    upgrade) shift; upgrade_cmd "$@" ;;
+    uninstall)
+      shift
+      uninstall_entry=$0
+      if [ -L "$uninstall_entry" ]; then
+        uninstall_entry=$(perl -MCwd=abs_path -e 'print abs_path($ARGV[0]) // ""' "$uninstall_entry")
+        [ -n "$uninstall_entry" ] || die 'cannot resolve the uninstall command path'
+      fi
+      case $uninstall_entry in */*) uninstall_dir=${uninstall_entry%/*} ;; *) uninstall_dir=. ;; esac
+      # shellcheck disable=SC1091 # Installed alongside the CLI.
+      . "$uninstall_dir/lib/uninstall.sh"
+      uninstall_cmd "$@" ;;
+    *) usage; die "unknown subcommand: $subcommand" ;;
+  esac
+  exit
+}

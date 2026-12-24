@@ -1,0 +1,2 @@
+executor	opencode	zai-coding-plan/glm-5.4	-	-	-	2700	config/stations/opencode.json
+reviewer	claude	-	-	-	-	1200	config/stations/claude.settings.json

@@ -1,0 +1,240 @@
+# CI — pull-request gate. See docs/reference/ci-cd.md for the reasoning behind this shape.
+#
+# Shipped INERT: `init.sh --stack <profile>` fills the runtime setup block.
+#
+# Action SHAs below were current when this template shipped. Re-verify them against the
+# latest releases when you adopt it (docs/reference/stack-assessment.md) — pinning is only useful if the
+# pin is a version you actually chose.
+#
+# Action pins verified: 2026-11-20
+# Checked by scripts/check-action-pins.sh. After re-verifying, run it with --stamp.
+
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  # dorny/paths-filter calls the GitHub Pulls API to list changed files; without this
+  # scope it errors with "Resource not accessible by integration" on hardened repos
+  # and forked-PR contexts.
+  pull-requests: read
+
+# Cancel superseded runs when a PR is updated — the old run's verdict is already stale.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # ── Detect what changed ──────────────────────────────────────────────────────
+  # App runs when any changed file is outside the bookkeeping list.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-24.04
+    outputs:
+      app: ${{ steps.filter.outputs.app }}
+      docs: ${{ steps.filter.outputs.docs }}
+      app_key: ${{ steps.app_key.outputs.key }}
+      app_cached: ${{ steps.app_source.outcome == 'success' && steps.app_source.outputs.cached || 'false' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Filter paths
+        id: filter
+        uses: dorny/paths-filter@7b450fff21473bca461d4b92ce414b9d0420d706 # v4.0.2
+        with:
+          # Add a negated glob only after every failing reader of those files runs in Docs.
+          # Keep payload files (including .gitkeep) out of these globs. The Docs rule is
+          # one brace glob because every predicate must match the same changed file.
+          # Extend its alternatives to cover any bookkeeping paths you add.
+          predicate-quantifier: every
+          filters: |
+            app:
+              - '!docs/inprogress/**/*.md'
+              - '!docs/done/**/*.md'
+              - '!docs/backlog/**/*.md'
+              - '!docs/memory/**/*.md'
+              - '!docs/MEMORY.md'
+              - '!ROADMAP.md'
+              - '!docs/agentic-flow-explained.html'
+            docs:
+              - '{docs/**,*.md,.github/workflows/ci.yml}'
+      # Checkout defaults to the pull_request merge commit.
+      - name: Compute App input key
+        id: app_key
+        if: steps.filter.outputs.app == 'true'
+        continue-on-error: true
+        run: |
+          if ! key=$(scripts/app-input-key.sh); then
+            echo '::warning::App-input key unavailable; App checks run every time'
+            exit 1
+          fi
+          printf 'key=%s\n' "$key" >> "$GITHUB_OUTPUT"
+      - name: Restore green App result
+        id: app_cache
+        if: steps.app_key.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/agentic-flow-app-green
+          key: app-green-v1-${{ steps.app_key.outputs.key }}
+      - name: Report reused App checks
+        id: app_source
+        if: steps.app_cache.outcome == 'success' && steps.app_cache.outputs.cache-hit == 'true'
+        continue-on-error: true
+        env:
+          APP_CACHE_FILE: ${{ runner.temp }}/agentic-flow-app-green
+        run: |
+          source_run=$(cat "$APP_CACHE_FILE")
+          prefix="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/"
+          [[ $source_run == "$prefix"* && ${source_run#"$prefix"} =~ ^[0-9]+/attempts/[0-9]+$ ]] || exit 1
+          printf 'Reused App checks from %s.\n' "$source_run" >> "$GITHUB_STEP_SUMMARY"
+          printf 'cached=true\n' >> "$GITHUB_OUTPUT"
+
+  # ── Secrets scan ─────────────────────────────────────────────────────────────
+  # Deliberately NOT path-filtered: a credential can land in any file.
+  secrets-scan:
+    name: Secrets scan
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Scan PR diff for verified leaked secrets
+        uses: trufflesecurity/trufflehog@27b0417c16317ca9a472a9a8092acce143b49c55 # v3.95.9
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          # --only-verified: report a finding only when the credential is confirmed live.
+          # Without it the noise floor trains everyone to ignore this job.
+          extra_args: --only-verified
+
+  # ── The gate itself ──────────────────────────────────────────────────────────
+  # Steps stay thin and call Make targets: CI green must mean the same thing as
+  # local green. If something here can't be a Make target, the Makefile is incomplete.
+  # A draft PR runs `make check` only. `ready_for_review` starts the test suite and build.
+  app:
+    name: App checks
+    needs: changes
+    if: needs.changes.outputs.app == 'true' && needs.changes.outputs.app_cached != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python package tooling
+        run: python3 -m pip install --upgrade pip
+      - name: Install locked Python dependencies
+        run: |
+          if [ -f requirements.txt ]; then
+            python3 -m pip install --require-hashes -r requirements.txt
+          fi
+
+      # `make test` lints the harness scripts with ShellCheck. Pin the version the suite is
+      # verified against: ubuntu-24.04 ships 0.9.0, which reports the hooks' indirectly
+      # invoked callbacks as unreachable (SC2317), and a runner image update can change it.
+      - name: Install pinned ShellCheck
+        env:
+          SHELLCHECK_VERSION: v0.11.0
+          SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+        run: |
+          archive="shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/$archive"
+          echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
+
+      # prek installs the Git hooks. Pin the version and the archive checksum, as for
+      # ShellCheck.
+      - name: Install pinned prek
+        env:
+          PREK_VERSION: v0.6.1
+          PREK_SHA256: 438cfd5f6d9eb0e9159c62132e45bd988d352858ee60a0dc2d5edb47729d512e
+        run: |
+          archive="prek-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/j178/prek/releases/download/$PREK_VERSION/$archive"
+          echo "$PREK_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/prek-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+
+      - name: Fast gate (type-check + lint)
+        run: make check
+      - name: Repo-scope scaffold doctor
+        run: |
+          prek install --scope repo -t pre-commit -t pre-push
+          scripts/doctor.sh --check --scope repo --skip-make-check
+      - name: Test suite
+        if: ${{ !github.event.pull_request.draft }}
+        env:
+          AGENTIC_BASE_REF: origin/${{ github.base_ref }}
+        run: make test
+      - name: Build
+        if: ${{ !github.event.pull_request.draft }}
+        run: make build
+      - name: Record green App result
+        id: app_green
+        if: success() && needs.changes.outputs.app_key != '' && !github.event.pull_request.draft
+        continue-on-error: true
+        env:
+          APP_CACHE_FILE: ${{ runner.temp }}/agentic-flow-app-green
+        run: |
+          printf '%s/%s/actions/runs/%s/attempts/%s\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$APP_CACHE_FILE"
+      - name: Save green App result
+        if: success() && steps.app_green.outcome == 'success' && !github.event.pull_request.draft
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/agentic-flow-app-green
+          key: app-green-v1-${{ needs.changes.outputs.app_key }}
+
+  docs:
+    name: Docs index
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Docs index is derived, not hand-edited
+        run: scripts/docs-index.sh --check
+      - name: Memory index and citations
+        run: scripts/check-memory-index.sh
+
+  # ── Required-status gate ──────────────────────────────────────────────────────
+  # Make THIS the only required status check in branch protection.
+  #
+  # Path-filtered jobs skip; a skipped job never reports a status; a required check
+  # that never reports blocks the PR forever. So the jobs above cannot be named as
+  # required checks directly. This one always reports: `skipped` passes, `failure`
+  # and `cancelled` fail. Add every new job to `needs` AND to the loop below —
+  # a job missing from the loop is a job nothing enforces.
+  ci-gate:
+    name: CI gate
+    needs: [changes, secrets-scan, app, docs]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Assert no upstream job failed or was cancelled
+        run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "Detect changes ended in '${{ needs.changes.result }}'"
+            exit 1
+          fi
+
+          for result in \
+            "${{ needs.secrets-scan.result }}" \
+            "${{ needs.app.result }}" \
+            "${{ needs.docs.result }}"; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "Upstream job ended in '$result'"; exit 1 ;;
+            esac
+          done
