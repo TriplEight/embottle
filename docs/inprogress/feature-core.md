@@ -399,7 +399,7 @@ under a read-only path and `exposed` for a workspace target, skipped with a reas
 ## Status / Implementation status
 - **Evidence schema:** v2
 - **Tracking issue:** pending
-- **Approval:** pending
+- **Approval:** status=approved; by=TriplEight; at=2026-12-24; rev=490d417a9c950b0b5fda38c7065247567896a89e
 - **Implementation head:** source=pr-head
 - **Implementation PR:** pending
 - **Verification evidence:** source=final-approval-run
