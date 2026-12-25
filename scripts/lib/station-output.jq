@@ -20,7 +20,8 @@ elif $cli == "opencode" then
 else error("unknown station CLI") end
 # A station that cannot enforce a schema (OpenCode) often explains first and ends with the JSON,
 # sometimes fenced. Take the last line-leading object that parses; anything else stays a string.
-| .result |= (if type == "string" then
+# Plain assignment, not |=: jq 1.6 drops the value of a try inside an update (result null).
+| .result = (.result | if type == "string" then
     (. as $raw | try fromjson catch (
       ([$raw | match("(^|\n)\\{"; "g").offset] | reverse) as $starts
       | first($starts[] as $o | $raw[$o:] | sub("\\s*```\\s*$"; "") | try fromjson catch empty | select(type == "object"))
