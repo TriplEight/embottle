@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-import embottlement as eb
+import embottle as eb
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

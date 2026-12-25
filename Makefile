@@ -41,7 +41,7 @@ lint:           ## ShellCheck on every inventoried shell file
 test-one:       ## one harness group: F=controller|stations supports S=tag[,tag]
 	@uv run --frozen pytest "$(F)"
 build:          ## production build
-	@echo "No build step: embottlement.py is the artefact."
+	@echo "No build step: embottle.py is the artefact."
 run:            ## start the app locally (for /run and /verify)
 	@scripts/doctor.sh
 RED_FIRST_SIGNATURE := ^FAILED .* - (assert |AssertionError)

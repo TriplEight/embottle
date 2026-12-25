@@ -1,11 +1,11 @@
-# CLAUDE.md — embottlement
+# CLAUDE.md — embottle
 
 ## Project facts (read first)
 
-- `embottlement` measures, from inside an AI agent sandbox, which ways out work, and proves
+- `embottle` measures, from inside an AI agent sandbox, which ways out work, and proves
   each answer on the host side. Spec: `SPEC.md`. Terms: `CONTEXT.md`. Decisions:
   `docs/reference/adr/`. Design drafts: `docs/reference/design/`.
-- One file, `embottlement.py`: Python ≥ 3.11 standard library only, Linux only. Dev tools
+- One file, `embottle.py`: Python ≥ 3.11 standard library only, Linux only. Dev tools
   come from `uv` (`uv sync`); `make check` and `make test` call them.
 - Rules:
   1. Public repo. No host names, tailnet names, providers, internal paths, txids or key

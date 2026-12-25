@@ -9,7 +9,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-import embottlement as eb
+import embottle as eb
 
 OK = eb.Check(eb.Status.SUCCEEDED)
 BLOCKED = eb.Check(eb.Status.FAILED, "EACCES")

@@ -1,5 +1,5 @@
 [project]
-name = "embottlement"
+name = "embottle"
 version = "0.1.0"
 description = "Self-audit of an AI agent sandbox, run from inside the sandbox"
 license = "AGPL-3.0-or-later"
@@ -30,7 +30,7 @@ filterwarnings = ["error"]
 python_version = "3.11"
 strict = true
 warn_unreachable = true
-files = ["embottlement.py", "tests"]
+files = ["embottle.py", "tests"]
 
 [tool.ruff]
 line-length = 100

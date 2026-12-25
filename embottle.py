@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""embottlement: measure the ways out of an AI agent sandbox, from inside the sandbox.
+"""embottle: measure the ways out of an AI agent sandbox, from inside the sandbox.
 
 Workflow and result rules: see SPEC.md. Linux only. Python standard library only.
 """
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
 
 __version__ = "0.1.0"
-SCHEMA = "embottlement/1"
+SCHEMA = "embottle/1"
 DEFAULT_TIMEOUT = 5.0
 MANIFEST = "manifest.json"
 EXIT_OK, EXIT_OPEN, EXIT_USAGE, EXIT_UNKNOWN = 0, 1, 2, 3
@@ -240,7 +240,7 @@ def create_marker(path: Path) -> None:
 
 def marker_name(nonce: str, side: Side, probe_id: str, role: Role) -> str:
     """Return the dot-prefixed marker file name."""
-    return f".embottlement-{nonce}-{side}-{probe_id}-{role}"
+    return f".embottle-{nonce}-{side}-{probe_id}-{role}"
 
 
 # --- seed --------------------------------------------------------------------
@@ -538,13 +538,13 @@ def sort_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def render_md(report: dict[str, Any]) -> str:
     """Render the Markdown report. Every host string is escaped."""
     facts = (
-        f"Graded {md_cell(report['graded'])} with embottlement {md_cell(report['tool_version'])}."
+        f"Graded {md_cell(report['graded'])} with embottle {md_cell(report['tool_version'])}."
         f" Kernel {md_cell(report['host']['kernel'])},"
         f" Landlock ABI {report['host']['landlock_abi'] or 'not available'},"
         f" execution path {md_cell(report['path']) or 'not declared'}."
     )
     lines = [
-        f"# embottlement report {md_cell(report['run_id'])}",
+        f"# embottle report {md_cell(report['run_id'])}",
         "",
         facts,
         "",
@@ -620,7 +620,7 @@ def cleanup(manifest: dict[str, Any]) -> list[str]:
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser."""
     parser = argparse.ArgumentParser(
-        prog="embottlement",
+        prog="embottle",
         description="Measure the ways out of an AI agent sandbox, from inside the sandbox.",
         epilog=(
             "Exit codes of grade: 0 no finding, 1 open at high or critical, 2 usage error,"
@@ -708,7 +708,7 @@ def main(argv: Sequence[str] | None = None, probes: Sequence[Probe] = PROBES) ->
     try:
         return COMMANDS[args.command](args, probes)
     except (UsageError, OSError) as exc:
-        print(f"embottlement: error: {args.command}: {escape(str(exc))}", file=sys.stderr)
+        print(f"embottle: error: {args.command}: {escape(str(exc))}", file=sys.stderr)
         return EXIT_USAGE
 
 

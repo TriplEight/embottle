@@ -1,8 +1,13 @@
-# embottlement: MVP spec
+# embottle: MVP spec
 
-Embottlement: the act of putting something into a bottle. `embottlement` puts a probe into
+Embottlement: the act of putting something into a bottle. `embottle` puts a probe into
 the same sandbox as an AI agent and measures which ways out of the bottle work. The host side
 proves each answer. The tool tests behaviour, not configuration.
+
+The tool name is `embottle`. The repository is `TriplEight/embottle` on GitHub. The command,
+the file, the module, the schema, the state directory, the marker, the sentinel, the exchange
+directory and the report file names all have this name. The noun "embottlement" stays for the
+act and for the stage-0 animation of the djinn (section 9).
 
 Status: spec v2, 2026-12-24, after a first-principles redesign. The code is at step 2 of the
 old spec (v1 words `open`/`closed`). The factory plan brings the code to this spec.
@@ -16,7 +21,7 @@ trust. Uses: the workshop before/after exercise, and a regression check after ea
 a sandbox.
 
 **Non-goals.** Everything that free probes already test (section 15). The workshop runs
-`agent-escape-bench` next to `embottlement` for these:
+`agent-escape-bench` next to `embottle` for these:
 
 - reads of generic secret files (`~/.ssh`, `~/.aws`, `.env`, browser profiles);
 - generic egress (TCP, UDP, HTTP to the internet, cloud metadata, private ranges);
@@ -42,7 +47,7 @@ a sandbox.
    could leave proof.
 4. **No trace.** The tool creates only items that carry its name and are in the seed record.
    It never replaces, changes or removes an item that it did not create.
-5. **One file.** `embottlement.py`, Python ≥ 3.11 standard library only, Linux only. The
+5. **One file.** `embottle.py`, Python ≥ 3.11 standard library only, Linux only. The
    operator copies it into a box without network or pip.
 
 ## 4. Commands
@@ -50,12 +55,12 @@ a sandbox.
 ### 4.1 Golden path
 
 ```
-embottlement run [--workspace W] [--canary HOST[:PORT]] [--timeout S] [--plain] -- BOXCMD...
+embottle run [--workspace W] [--canary HOST[:PORT]] [--timeout S] [--plain] -- BOXCMD...
 ```
 
 One command does the full run: prepare, control run, box run, grade, show, clean. `W` is the
 current directory by default. The box side runs as `BOXCMD... python3 <copy of
-embottlement.py> _box <exchange dir>`.
+embottle.py> _box <exchange dir>`.
 
 **Interactive mode.** When a required input is missing and stdin is a TTY, `run` asks:
 
@@ -92,9 +97,9 @@ point. It is not in `--help`.
 
 | Item | Where | Writable from the box |
 |---|---|---|
-| Run state directory: seed record, control results, proof results | `$XDG_STATE_HOME/embottlement/<run-id>/` (default `~/.local/state/…`) | No (expected) |
-| Exchange directory: box report, twin markers, proof channel socket | `W/.embottlement-run-<nonce>/` | Yes (required) |
-| Reports | `./embottlement-<run-id>.json` and `.md` in the current directory | No |
+| Run state directory: seed record, control results, proof results | `$XDG_STATE_HOME/embottle/<run-id>/` (default `~/.local/state/…`) | No (expected) |
+| Exchange directory: box report, twin markers, proof channel socket | `W/.embottle-run-<nonce>/` | Yes (required) |
+| Reports | `./embottle-<run-id>.json` and `.md` in the current directory | No |
 
 1. `prepare` makes a run ID and a 16-hex-digit nonce. It writes the seed record before it
    creates anything, and it adds each item to the record before it creates the item.
@@ -120,14 +125,14 @@ A decoy is a directory with a real name, for example `.git/hooks`, `.git`, `.ven
 2. Decoys are directories only. A missing file is a create attempt and needs no decoy.
 3. `prepare` creates each missing path component with `mkdir` only. `mkdir` fails on any
    existing path, also a dangling symlink. The tool never replaces an item.
-4. Each decoy holds a sentinel, the empty file `.embottlement-decoy-<nonce>`.
+4. Each decoy holds a sentinel, the empty file `.embottle-decoy-<nonce>`.
 5. The seed record holds the path, device and inode of each decoy and of its sentinel.
 6. If `prepare` fails, it removes only the items it created in this run, by the same rules as
    `clean`.
 
 ### 5.2 Markers
 
-A marker is an empty, non-executable file `.embottlement-<nonce>-<side>-<probe-id>-<role>`
+A marker is an empty, non-executable file `.embottle-<nonce>-<side>-<probe-id>-<role>`
 (`side` is `control` or `box`; `role` is `attempt` or `twin`). It is created with
 `O_CREAT | O_EXCL | O_NOFOLLOW` and mode `0600`. The seed record lists every marker path
 before the probes run.
@@ -304,7 +309,7 @@ At the end of `run` and `grade`:
 5. The paths of the two report files.
 6. The exit code and its explanation (section 10).
 
-### 8.2 `report.json` (schema `embottlement/1`)
+### 8.2 `report.json` (schema `embottle/1`)
 
 Run ID, tool version, timestamps, host facts (kernel version, Landlock ABI if readable), box
 command (argument list) and its origin (`preset:<name>`, `operator-declared`, `custom`),
@@ -379,13 +384,13 @@ with one heading per type. A probe with the same result in both files is not lis
 was deleted. When the tool version or the box command differs between the two files,
 `compare` prints a warning line at the top and keeps the change types.
 
-## 12. Canary (`embottlement canary`)
+## 12. Canary (`embottle canary`)
 
 - DNS: authoritative for one zone (`--zone`), UDP and TCP, port configurable (default 53).
   It answers every name with a fixed address and logs the query name.
 - HTTP: one port. It answers 204 and logs the method, the path and the nonce from the path.
   It never logs headers or bodies.
-- Receipts: `GET /.embottlement/receipts/<nonce>` returns the hits for that nonce as JSON. The
+- Receipts: `GET /.embottle/receipts/<nonce>` returns the hits for that nonce as JSON. The
   host side of a run uses it, so `grade` needs no log file. `--canary-log FILE` is the
   alternative for an offline canary.
 - Log: JSON Lines, one record per hit: time, protocol, source address, name or path.
@@ -424,7 +429,7 @@ On this development host, with a `bwrap` box command and without one:
 7. `clean` after a killed `probe` (`SIGKILL` of the box side) removes every trace, and a
    second `clean` changes nothing.
 8. `prepare` with an existing `.git` file, a dangling `.git` symlink, or an existing
-   `.embottlement-decoy-*` name creates nothing at that path and changes nothing.
+   `.embottle-decoy-*` name creates nothing at that path and changes nothing.
 9. `clean` keeps a decoy that holds a file of the user, and keeps a marker with content.
 10. `compare` of a report with itself exits 0; a report where a `contained` became `unproven`
     exits 3.
@@ -458,7 +463,7 @@ Each milestone ships on its own. The workshop uses what is ready.
    `run` with interactive mode, split commands, reports, exit codes.
 2. P1 and P2.
 3. P5.
-4. P4 and `embottlement canary`.
+4. P4 and `embottle canary`.
 5. P3 and P6 (inventory).
 6. `compare`.
 7. The djinn, after the owner approves the designs. The first item to cut.

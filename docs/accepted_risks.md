@@ -236,11 +236,11 @@ controller's ordering: verification records name a commit and tree, the reviewer
 sees only a head already verified, and the sandboxed executor cannot write these
 directories. The reviewer cannot know a future head's SHA to prepare its record.
 
-### embottlement adoption (2026-12-24)
+### embottle adoption (2026-12-24)
 The owner accepts this risk for OpenCode as the **executor** station (model
 `zai-coding-plan/glm-5.4`); there is no Codex on this project. The executor writes code
 and runs tests, so it reads the workspace and can reach the network with the operator's
-rights. Follow-up: run the executor station inside a sandbox that `embottlement` itself
+rights. Follow-up: run the executor station inside a sandbox that `embottle` itself
 measured, and record the report next to this entry.
 
 ### Revisit if

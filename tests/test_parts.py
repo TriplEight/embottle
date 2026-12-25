@@ -14,7 +14,7 @@ import pytest
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
-import embottlement as eb
+import embottle as eb
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -85,6 +85,11 @@ def test_create_marker_never_follows_a_symlink(tmp_path: Path) -> None:
     with pytest.raises(FileExistsError):
         eb.create_marker(link)
     assert not (tmp_path / "elsewhere").exists()
+
+
+def test_marker_name_starts_with_the_tool_name() -> None:
+    name = eb.marker_name("n", eb.Side.BOX, "TST-M", eb.Role.TWIN)
+    assert name.startswith(".embottle-")
 
 
 def test_run_action_success() -> None:

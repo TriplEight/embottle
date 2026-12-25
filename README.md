@@ -1,8 +1,8 @@
-# embottlement
+# embottle
 
 Embottlement: the act of putting something into a bottle.
 
-`embottlement` measures, from inside an AI agent sandbox, which ways out of the bottle work,
+`embottle` measures, from inside an AI agent sandbox, which ways out of the bottle work,
 and proves each answer on the host side. It belongs to the talk and workshop "Agent in a
 Bottle" (40C3, Critical Decentralisation Cluster).
 

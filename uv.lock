@@ -80,7 +80,7 @@ wheels = [
 ]
 
 [[package]]
-name = "embottlement"
+name = "embottle"
 version = "0.1.0"
 source = { virtual = "." }
 

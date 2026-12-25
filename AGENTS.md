@@ -1,4 +1,4 @@
-# AGENTS.md — embottlement
+# AGENTS.md — embottle
 
 > **This project:** the executor is OpenCode with `zai-coding-plan/glm-5.4`, not Codex.
 > Read every "Codex" in this file as "the executor". `git-codex` is not installed: commit

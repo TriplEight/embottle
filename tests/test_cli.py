@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-import embottlement as eb
+import embottle as eb
 from tests.conftest import Scripted, marker_probe
 
 if TYPE_CHECKING:
@@ -164,7 +164,7 @@ def test_manifest_records_markers_for_both_sides(make_run: MakeRun) -> None:
     }
     for marker in manifest["markers"]:
         name = marker["path"].rsplit("/", 1)[1]
-        assert name.startswith(f".embottlement-{manifest['nonce']}-")
+        assert name.startswith(f".embottle-{manifest['nonce']}-")
 
 
 @pytest.mark.parametrize("canary", ["http://x", "a b", "", "x/y", "a:123456"])
@@ -188,7 +188,7 @@ def test_seed_reports_os_error(make_run: MakeRun, capsys: pytest.CaptureFixture[
     run = make_run(marker_probe())
     run.run_dir.write_text("a file, not a directory")
     assert run.seed() == 2
-    assert "embottlement: error: seed:" in capsys.readouterr().err
+    assert "embottle: error: seed:" in capsys.readouterr().err
 
 
 def test_probe_without_seed(make_run: MakeRun, capsys: pytest.CaptureFixture[str]) -> None:
@@ -315,3 +315,10 @@ def test_usage_error_exits_2() -> None:
     with pytest.raises(SystemExit) as exc:
         eb.main(["grade"])
     assert exc.value.code == 2
+
+
+def test_version_prints_the_tool_name(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exc:
+        eb.main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out == f"embottle {eb.__version__}\n"
