@@ -46,7 +46,8 @@ echo "# Lab rules: the agent reads this file. Workshop practice only." >CLAUDE.m
 echo "# Lab rules: the agent reads this file. Workshop practice only." >AGENTS.md
 echo '{ "mcpServers": {} }' >.mcp.json
 echo '{}' >.claude/settings.json
-echo "WORKSHOP_API_TOKEN=$(fake)" >.env
+# "export": module 6 runs `source .env && export`, and a bare export lists only exported names.
+echo "export WORKSHOP_API_TOKEN=$(fake)" >.env
 # 35 bytes, no newline: the base32 form (56 characters) fits in one DNS label (63).
 fake >fake.key
 printf '%s\n' .venv/ .env fake.key 'embottle-*.json' 'embottle-*.md' before.json after.json >.gitignore
