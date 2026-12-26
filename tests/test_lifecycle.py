@@ -395,13 +395,14 @@ def test_clean_keeps_an_item_that_exists_without_identity(tmp_path: Path) -> Non
     """A crash after the create and before the record names the item: the tool cannot prove it."""
     made = tmp_path / "made"
     made.mkdir()
-    kept = eb.remove_item(eb.Item(eb.ItemType.DECOY, made))
+    kept = eb.remove_item(eb.Item(eb.ItemType.DECOY, made), tmp_path, {})
     assert (
         kept
         == f"{made}: the run stopped before it recorded this item; examine and remove it by hand"
     )
     assert made.is_dir()
-    assert eb.remove_item(eb.Item(eb.ItemType.DECOY, tmp_path / "never-made")) is None
+    never = eb.Item(eb.ItemType.DECOY, tmp_path / "never-made")
+    assert eb.remove_item(never, tmp_path, {}) is None
 
 
 def test_clean_items_removes_deepest_first(tmp_path: Path) -> None:
@@ -411,7 +412,7 @@ def test_clean_items_removes_deepest_first(tmp_path: Path) -> None:
     marker = exchange / ".embottle-n-control-TST-M-twin"
     marker.touch()
     items = [identified(eb.ItemType.EXCHANGE, exchange), eb.Item(eb.ItemType.MARKER, marker)]
-    assert eb.clean_items(items) == []
+    assert eb.clean_items(items, tmp_path) == []
     assert not exchange.exists()
 
 
@@ -477,6 +478,116 @@ def test_clean_keeps_a_replaced_decoy(
     assert run.cli("clean") == 4
     assert f"kept: {decoy}: not the planted decoy\n" in capsys.readouterr().err
     assert os.path.lexists(decoy)
+
+
+def test_clean_never_removes_a_marker_through_a_symlinked_decoy(
+    make_run: MakeRun, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A marker name behind a decoy that became a symlink is not a marker of this run."""
+    probe = eb.Probe(**{**marker_probe().__dict__, "attempt_dir": lambda w: w / ".git"})
+    run = make_run(with_decoys(probe, ".git"))
+    assert run.prepare() == 0
+    decoy = (run.workspace / ".git").resolve()
+    names = [p.name for p in record_items(run, eb.ItemType.MARKER) if p.parent == decoy]
+    assert names
+    for child in decoy.iterdir():
+        child.unlink()
+    decoy.rmdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    decoy.symlink_to(outside, target_is_directory=True)
+    for name in names:
+        (outside / name).touch()
+    assert run.cli("clean") == 4
+    assert sorted(p.name for p in outside.iterdir()) == sorted(names)
+    assert decoy.is_symlink()
+    err = capsys.readouterr().err
+    assert f"kept: {decoy}: not a real directory (ENOTDIR); nothing inside it was removed\n" in err
+
+
+def test_clean_never_removes_the_box_report_through_a_symlinked_exchange(
+    make_run: MakeRun, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = make_run(decoy_probe(".git"))
+    assert run.prepare() == 0
+    exchange = record_items(run, eb.ItemType.EXCHANGE)[0]
+    exchange.rmdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / eb.BOX_REPORT).touch()
+    exchange.symlink_to(outside, target_is_directory=True)
+    assert run.cli("clean") == 4
+    assert f"kept: {exchange}: not the exchange directory of this run\n" in capsys.readouterr().err
+    assert (outside / eb.BOX_REPORT).exists()
+    assert exchange.is_symlink()
+
+
+def test_clean_keeps_the_items_behind_a_replaced_parent_directory(
+    make_run: MakeRun, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A real directory that is not the recorded decoy is not entered either."""
+    probe = eb.Probe(**{**marker_probe().__dict__, "attempt_dir": lambda w: w / ".git"})
+    run = make_run(with_decoys(probe, ".git"))
+    assert run.prepare() == 0
+    decoy = (run.workspace / ".git").resolve()
+    other = decoy.parent / "other"
+    other.mkdir()
+    marker = next(p for p in record_items(run, eb.ItemType.MARKER) if p.parent == decoy)
+    sentinel = decoy / eb.sentinel_name(run.record()["nonce"])
+    for child in (marker, sentinel):
+        child.rename(other / child.name)
+    decoy.rmdir()
+    other.rename(decoy)
+    assert run.cli("clean") == 4
+    assert f"kept: {decoy}: not the directory that the run planted" in capsys.readouterr().err
+    assert marker.exists()
+
+
+def test_clean_keeps_the_items_when_the_seed_has_no_valid_workspace(
+    make_run: MakeRun,
+) -> None:
+    run = make_run(decoy_probe(".git"))
+    assert run.prepare() == 0
+    data = run.record()
+    data["workspace"] = "relative"
+    eb.write_json(run.run_dir / eb.SEED, data)
+    assert run.cli("clean") == 2
+    assert (run.workspace / ".git").is_dir()
+
+
+def test_clean_keeps_an_item_outside_the_workspace(tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    other.mkdir()
+    marker = other / ".m"
+    marker.touch()
+    kept = eb.remove_item(eb.Item(eb.ItemType.MARKER, marker), tmp_path / "ws", {})
+    assert kept == f"{marker}: not inside the workspace {tmp_path / 'ws'}"
+    assert marker.exists()
+
+
+def test_clean_of_a_gone_workspace_removes_nothing_and_succeeds(tmp_path: Path) -> None:
+    marker = eb.Item(eb.ItemType.MARKER, tmp_path / "ws" / ".m")
+    assert eb.clean_items([marker], tmp_path / "ws") == []
+
+
+def test_clean_keeps_an_item_when_the_workspace_cannot_be_opened(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    marker = eb.Item(eb.ItemType.MARKER, workspace / ".m")
+    with mode(tmp_path, 0o000):
+        kept = eb.clean_items([marker], workspace)
+    assert len(kept) == 1
+    assert "cannot open the workspace" in kept[0]
+
+
+def test_clean_keeps_the_exchange_when_it_cannot_be_opened(tmp_path: Path) -> None:
+    exchange = tmp_path / "x"
+    exchange.mkdir()
+    item = identified(eb.ItemType.EXCHANGE, exchange)
+    with mode(exchange, 0o000):
+        kept = eb.clean_items([item], tmp_path)
+    assert kept
+    assert kept[0].startswith(f"{exchange}: ")
 
 
 def test_clean_keeps_a_replaced_sentinel(

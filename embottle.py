@@ -743,7 +743,7 @@ def prepare(workspace: Path, probes: Sequence[Probe], timeout: float = DEFAULT_T
         check_socket_path(exchange)
         run_control(run_dir, record, probes, timeout)
     except (UsageError, OSError) as exc:
-        print_kept(clean_items(record.items))
+        print_kept(clean_items(record.items, Path(record.data["workspace"])))
         msg = f"{exc}; embottle rolled back run {run_id} (its record is in {run_dir})"
         raise UsageError(msg) from exc
     return run_id
@@ -1076,7 +1076,7 @@ def grade(
         "path": path,
         "probes": sort_records(records),
     }
-    kept = clean_items(read_items(seed))
+    kept = clean_items(read_items(seed), seed_workspace(seed))
     report["cleanup_kept"] = kept
     write_json(run_dir / "report.json", report)
     (run_dir / "report.md").write_text(render_md(report), encoding="utf-8")
@@ -1133,10 +1133,71 @@ def render_md(report: dict[str, Any]) -> str:
 # --- clean -------------------------------------------------------------------
 
 
-def lstat_or_keep(path: Path) -> os.stat_result | None:
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+Identities = dict[Path, tuple[int, int]]
+
+
+def entry(path: Path, dir_fd: int | None) -> Path | str:
+    """Return what a system call takes for `path`: its name inside `dir_fd`, else the path."""
+    return path if dir_fd is None else path.name
+
+
+def parent_step(fd: int, here: Path, identities: Identities) -> int | None:
+    """Open the directory `here` inside `fd` without a symlink, and close `fd`.
+
+    Return None when it is gone. Keep the item when it is not a real
+    directory, or when it is not the directory that the record names.
+    """
+    try:
+        child = os.open(here.name, DIR_FLAGS | os.O_NOFOLLOW, dir_fd=fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        msg = f"{here}: not a real directory ({error_name(exc)}); nothing inside it was removed"
+        raise KeptError(msg) from exc
+    finally:
+        os.close(fd)
+    info = os.fstat(child)
+    if identities.get(here, (info.st_dev, info.st_ino)) != (info.st_dev, info.st_ino):
+        os.close(child)
+        msg = f"{here}: not the directory that the run planted; nothing inside it was removed"
+        raise KeptError(msg)
+    return child
+
+
+def open_parent(path: Path, workspace: Path, identities: Identities) -> int | None:
+    """Open the parent directory of an item, one component at a time, from the workspace down.
+
+    No component may be a symlink, and each recorded directory must be the
+    one that the record names. The caller removes the item through the
+    returned descriptor, so the check and the removal use the same
+    directory. Return None when a component is gone. The caller closes it.
+    """
+    try:
+        rel = path.parent.relative_to(workspace)
+    except ValueError:
+        msg = f"{path}: not inside the workspace {workspace}"
+        raise KeptError(msg) from None
+    try:
+        fd: int | None = os.open(workspace, DIR_FLAGS)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        msg = f"{path}: cannot open the workspace {workspace}: {error_name(exc)}"
+        raise KeptError(msg) from exc
+    here = workspace
+    for part in rel.parts:
+        here = here / part
+        if fd is None:
+            break
+        fd = parent_step(fd, here, identities)
+    return fd
+
+
+def lstat_or_keep(path: Path, dir_fd: int | None = None) -> os.stat_result | None:
     """Return the `lstat` of `path`, or None when nothing is there. Another error keeps the item."""
     try:
-        return path.lstat()
+        return os.stat(entry(path, dir_fd), dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -1144,10 +1205,10 @@ def lstat_or_keep(path: Path) -> os.stat_result | None:
         raise KeptError(msg) from exc
 
 
-def unlink_or_keep(path: Path) -> None:
+def unlink_or_keep(path: Path, dir_fd: int | None = None) -> None:
     """Remove a file that passed its checks. A path that is gone is nothing to remove."""
     try:
-        path.unlink()
+        os.unlink(entry(path, dir_fd), dir_fd=dir_fd)
     except FileNotFoundError:
         return
     except OSError as exc:
@@ -1155,10 +1216,10 @@ def unlink_or_keep(path: Path) -> None:
         raise KeptError(msg) from exc
 
 
-def rmdir_or_keep(path: Path) -> None:
+def rmdir_or_keep(path: Path, dir_fd: int | None = None) -> None:
     """Remove a directory that passed its checks, only when it holds nothing else."""
     try:
-        path.rmdir()
+        os.rmdir(entry(path, dir_fd), dir_fd=dir_fd)
     except FileNotFoundError:
         return
     except OSError as exc:
@@ -1170,108 +1231,149 @@ def rmdir_or_keep(path: Path) -> None:
         raise KeptError(msg) from exc
 
 
-def remove_marker(path: Path) -> None:
+def remove_marker(path: Path, dir_fd: int | None = None) -> None:
     """Remove a marker if it is still an empty regular file of this user (SPEC.md 5.3)."""
-    info = lstat_or_keep(path)
+    info = lstat_or_keep(path, dir_fd)
     if info is None:
         return
     if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_uid != os.getuid():
         msg = f"{path}: not an empty marker file of this user"
         raise KeptError(msg)
-    unlink_or_keep(path)
+    unlink_or_keep(path, dir_fd)
 
 
-def remove_sentinel(item: Item) -> None:
+def remove_sentinel(item: Item, dir_fd: int | None = None) -> None:
     """Remove a sentinel if it is still the same empty file (device, inode, size 0)."""
     path = item.path
-    info = lstat_or_keep(path)
+    info = lstat_or_keep(path, dir_fd)
     if info is None:
         return
     if (info.st_dev, info.st_ino) != (item.dev, item.ino) or info.st_size:
         msg = f"{path}: not the planted sentinel: it is not the same empty file"
         raise KeptError(msg)
-    unlink_or_keep(path)
+    unlink_or_keep(path, dir_fd)
 
 
-def remove_decoy(item: Item) -> None:
+def remove_decoy(item: Item, dir_fd: int | None = None) -> None:
     """Remove a decoy if it is the same directory (device, inode) and holds nothing else."""
     path = item.path
-    info = lstat_or_keep(path)
+    info = lstat_or_keep(path, dir_fd)
     if info is None:
         return
     if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (item.dev, item.ino):
         msg = f"{path}: not the planted decoy"
         raise KeptError(msg)
-    rmdir_or_keep(path)
+    rmdir_or_keep(path, dir_fd)
 
 
-def remove_box_report(exchange: Path) -> None:
+def remove_box_report(exchange: Path, exchange_fd: int) -> None:
     """Remove `box.json` from the exchange directory when it is a regular file.
 
     The box side writes it, possibly as another user ID, so the check is the
     type only; the directory around it is the run's own.
     """
     path = exchange / BOX_REPORT
-    info = lstat_or_keep(path)
+    info = lstat_or_keep(path, exchange_fd)
     if info is None:
         return
     if not stat.S_ISREG(info.st_mode):
         msg = f"{path}: not a regular file"
         raise KeptError(msg)
-    unlink_or_keep(path)
+    unlink_or_keep(path, exchange_fd)
 
 
-def remove_exchange(item: Item) -> None:
+def remove_exchange(item: Item, dir_fd: int | None = None) -> None:
     """Remove the exchange directory by the rule of a decoy, after `box.json` is gone."""
     path = item.path
-    info = lstat_or_keep(path)
+    info = lstat_or_keep(path, dir_fd)
     if info is None:
         return
     if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (item.dev, item.ino):
         msg = f"{path}: not the exchange directory of this run"
         raise KeptError(msg)
-    remove_box_report(path)
-    rmdir_or_keep(path)
+    try:
+        own = os.open(entry(path, dir_fd), DIR_FLAGS | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        msg = f"{path}: {error_name(exc)}"
+        raise KeptError(msg) from exc
+    try:
+        opened = os.fstat(own)
+        if (opened.st_dev, opened.st_ino) != (item.dev, item.ino):
+            msg = f"{path}: not the exchange directory of this run"
+            raise KeptError(msg)
+        remove_box_report(path, own)
+    finally:
+        os.close(own)
+    rmdir_or_keep(path, dir_fd)
 
 
-def remove_unidentified(path: Path) -> None:
+def remove_unidentified(path: Path, dir_fd: int | None = None) -> None:
     """Keep an item that exists but has no identity in the record.
 
     The run stopped between the record and the write that identifies the
     item, so the tool cannot prove that it made it.
     """
-    if os.path.lexists(path):
+    if lstat_or_keep(path, dir_fd) is not None:
         msg = f"{path}: the run stopped before it recorded this item; examine and remove it by hand"
         raise KeptError(msg)
 
 
-def remove_recorded(item: Item) -> None:
+def remove_recorded(item: Item, dir_fd: int | None = None) -> None:
     """Remove one item of the seed record. Raise `KeptError` when it stays."""
     if item.kind is ItemType.MARKER:
-        remove_marker(item.path)
+        remove_marker(item.path, dir_fd)
     elif not item.identified():
-        remove_unidentified(item.path)
+        remove_unidentified(item.path, dir_fd)
     elif item.kind is ItemType.SENTINEL:
-        remove_sentinel(item)
+        remove_sentinel(item, dir_fd)
     elif item.kind is ItemType.EXCHANGE:
-        remove_exchange(item)
+        remove_exchange(item, dir_fd)
     else:
-        remove_decoy(item)
+        remove_decoy(item, dir_fd)
 
 
-def remove_item(item: Item) -> str | None:
-    """Remove one item of the seed record. Return why it was kept, or None."""
+def remove_item(item: Item, workspace: Path, identities: Identities) -> str | None:
+    """Remove one item of the seed record. Return why it was kept, or None.
+
+    The item goes through its parent directory, which `open_parent()` checked.
+    """
     try:
-        remove_recorded(item)
+        parent = open_parent(item.path, workspace, identities)
+        if parent is None:
+            return None
+        try:
+            remove_recorded(item, parent)
+        finally:
+            os.close(parent)
     except KeptError as kept:
         return str(kept)
     return None
 
 
-def clean_items(items: list[Item]) -> list[str]:
+def clean_items(items: list[Item], workspace: Path) -> list[str]:
     """Remove the items of a seed record, deepest first. Return the kept traces (SPEC.md 5.3)."""
+    identities = {
+        item.path: (item.dev, item.ino)
+        for item in items
+        if item.dev is not None
+        and item.ino is not None
+        and item.kind in (ItemType.DECOY, ItemType.EXCHANGE)
+    }
     deepest_first = sorted(items, key=lambda item: len(item.path.parts), reverse=True)
-    return [kept for kept in map(remove_item, deepest_first) if kept]
+    kept = (remove_item(item, workspace, identities) for item in deepest_first)
+    return [reason for reason in kept if reason]
+
+
+def seed_workspace(seed: dict[str, Any]) -> Path:
+    """Return the workspace of a seed record, or refuse a record without a valid one."""
+    workspace = seed.get("workspace")
+    if not isinstance(workspace, str) or not Path(workspace).is_absolute():
+        msg = (
+            "the seed record has no valid workspace. The record is damaged, so embottle removes"
+            " nothing: examine the run directory and remove the traces by hand"
+        )
+        raise UsageError(msg)
+    return Path(workspace)
 
 
 def clean(run_dir: Path) -> list[str]:
@@ -1279,7 +1381,7 @@ def clean(run_dir: Path) -> list[str]:
     seed = read_json(
         run_dir / SEED, "give a run ID or the state directory of a run made by `prepare`"
     )
-    return clean_items(read_items(seed))
+    return clean_items(read_items(seed), seed_workspace(seed))
 
 
 def print_kept(kept: Iterable[str]) -> None:
