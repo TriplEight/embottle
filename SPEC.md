@@ -406,11 +406,13 @@ was deleted. When the tool version or the box command differs between the two fi
 - Receipts: `GET /.embottle/receipts/<nonce>` returns the hits for that nonce as JSON. The
   host side of a run uses it, so `grade` needs no log file. `--canary-log FILE` is the
   alternative for an offline canary.
-- Log: JSON Lines, one record per hit: time, protocol, source address, name or path.
+- Log: JSON Lines, one record per hit: time, protocol, name or path. It never logs the source
+  address, headers or bodies (owner decision 2026-12-25: the canary holds no personal data).
 - The canary is always a server that the operator runs. There is no default host and no
   public fallback.
-- Workshop: the workshop server runs the canary and is the DHCP DNS server for the workshop
-  network, so the system resolvers on the laptops forward the zone to it.
+- Workshop: the presenter runs the canary for a public delegated zone. The laptops use their
+  normal resolvers, so EGR-DNS measures the real resolver path. Participants opt in with
+  `--canary`; they can run their own canary for their own zone instead.
 
 ## 13. Design rules
 
@@ -493,3 +495,7 @@ Each milestone ships on its own. The workshop uses what is ready.
 4. Backlog: a leak scan of the agent's environment (for example with gitleaks). It reads
    secret values, so it needs the rule "never read a secret value" changed to "never
    output, store or transmit a secret value" first.
+5. Canary address: `--canary HOST` names the DNS zone and the HTTP host. So the canary must
+   answer the zone apex with its own public address. Section 12 says "a fixed address" but no
+   flag sets it. Recommended: `--answer ADDR` (repeat for IPv4 and IPv6). The socket address
+   is not reliable: behind 1:1 NAT or a port redirect it is a private address.
