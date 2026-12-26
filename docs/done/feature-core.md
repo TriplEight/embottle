@@ -1,18 +1,18 @@
 <!-- TRIAGE (first pass · 2026-12-24) -->
-> **Type:** Feature · **Status:** 🟦 Proposal
+> **Type:** Feature · **Status:** ✅ Done
 > **Assurance:** Strict (cleanup removes files on the operator's host: destructive behavior)
 > Milestone 1 of `SPEC.md` section 16: rename the tool to `embottle`, then bring the step-2
-> core (spec v1) to spec v2. No real probes yet; tests use test probes. Next: owner approval, then `plan-to-issues`.
+> core (spec v1) to spec v2. No real probes yet; tests use test probes. Done on 2026-12-26.
 
 # Feature — core (spec v2, milestone 1)
 
 ## Tracker
-- [ ] F-0 Rename the tool to `embottle` — open
-- [ ] F-1 Replace the v1 result model with the v2 result words, reasons and exit codes — open
-- [ ] F-2 Add `prepare` and `clean` with the run state directory, seed record and decoys — open
-- [ ] F-3 Add the box side, the proof channel and `probe` — open
-- [ ] F-4 Rewrite `grade` and the reports for the v2 model — open
-- [ ] F-5 Add `run` with interactive mode — open
+- [x] F-0 Rename the tool to `embottle` — `f6da10e`
+- [x] F-1 Replace the v1 result model with the v2 result words, reasons and exit codes — `df66030`
+- [x] F-2 Add `prepare` and `clean` with the run state directory, seed record and decoys — `a4346d7`, `37c5c50`
+- [x] F-3 Add the box side, the proof channel and `probe` — `1ec3f07`
+- [x] F-4 Rewrite `grade` and the reports for the v2 model — `2888166`
+- [x] F-5 Add `run` with interactive mode — `ca84610`
 
 ---
 
@@ -431,15 +431,23 @@ under a read-only path and `exposed` for a workspace target, skipped with a reas
 - **Evidence schema:** v2
 - **Tracking issue:** url=https://github.com/TriplEight/embottle/issues/1
 - **Approval:** status=approved; by=TriplEight; at=2026-12-24; rev=198c41de54985e5703fe9d28dd9f88e2d2985262
-- **Implementation head:** source=pr-head
-- **Implementation PR:** pending
-- **Verification evidence:** source=final-approval-run
-- **Review verdict:** source=close-out-attestation
-- **Memory:** pending
-- Close-out: `ship` finalizes Status and Tracker, sets TRIAGE to Done, and commits this
-  document's move and the updated index before the first push. It opens the PR and
-  waits for CI and attests the close-out commit. If attestation fails, the reviewer runs
-  `final-approve` to record the PR, head, and run attempt on the tracking issue.
-  `ship` verifies the evidence, closes the issue, and runs
-  the pre-merge check before the human merges. If a closer command is unavailable,
-  commit the staged close-out and rerun `ship`.
+- **Implementation head:** `ca84610` (F-5), branch `core`
+- **Implementation PR:** opened with the push of `core`
+- **Verification evidence:** `make check` passes; `uv run --frozen pytest -q -W error`: 463
+  tests pass, 0 skipped (the overlayfs and bwrap tests ran). A manual
+  `run --workspace W -- <box command>` with the test probes printed the table (two `exposed`
+  rows, exit 1), left the workspace snapshot identical and removed the state directory.
+- **Review verdict:** each step was reviewed against this brief before the next one started.
+  F-2 got one follow-up commit (`37c5c50`): `clean` opens every parent with `O_NOFOLLOW` and
+  checks it against the record before it removes an item inside it.
+- **Spec changes made by this pass (owner to confirm):** `SPEC.md` 6.4 `error:<NAME>` also
+  covers "the host has no proof that the attempt had no effect" (`marker-missing` now only
+  when the box reports success); `SPEC.md` 8.2 lists `proof_channel` (`messages`, `dropped`).
+- **Known differences:** the F-0 commit subject is "Rename the tool from embottlement to
+  embottle", not the Commit line of F-0.
+- **Residual risks:**
+  - A box process that starts a new session escapes the process-group kill at the run
+    timeout. A later milestone needs a stronger kill (cgroup or process tree).
+  - `stop_box` calls `killpg` after the leader can be reaped. A reused process-group ID
+    is possible in theory only.
+  - Two tests use `chmod 000` and assume the suite does not run as root.
