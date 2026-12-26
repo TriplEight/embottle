@@ -9,9 +9,10 @@ Bottle" (40C3, Critical Decentralisation Cluster).
 ## Status
 
 - [`SPEC.md`](SPEC.md) is the MVP spec, version 2 (redesign of 2026-12-24).
-- The code implements the core of spec version 1: `seed`, `probe [--control]`, `grade` and
-  `clean`, with v1 result words (`open`, `closed`, `unknown`, `excluded`, `n/a`). It has no
-  real probes yet. `inventory` and `compare` exit 2 ("not implemented in this version").
+- The code is moving to spec version 2. It has the v2 result model (`exposed`, `contained`,
+  `unproven`, `skipped`, with reason codes) on the commands of the old core: `seed`,
+  `probe [--control]`, `grade` and `clean`. It has no real probes yet. `inventory` and
+  `compare` exit 2 ("not implemented in this version").
 - The work to bring the code to spec version 2 is planned in `docs/`.
 
 ## Development

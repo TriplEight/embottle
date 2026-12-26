@@ -9,8 +9,8 @@ the file, the module, the schema, the state directory, the marker, the sentinel,
 directory and the report file names all have this name. The noun "embottlement" stays for the
 act and for the stage-0 animation of the djinn (section 9).
 
-Status: spec v2, 2026-12-24, after a first-principles redesign. The code is at step 2 of the
-old spec (v1 words `open`/`closed`). The factory plan brings the code to this spec.
+Status: spec v2, 2026-12-24, after a first-principles redesign. The core plan brings the code
+from step 2 of the old spec (v1 words `open`/`closed`) to this spec.
 
 Terms: see [`CONTEXT.md`](CONTEXT.md). Decisions: see [`docs/reference/adr/`](docs/reference/adr/).
 
@@ -60,7 +60,9 @@ embottle run [--workspace W] [--canary HOST[:PORT]] [--timeout S] [--plain] -- B
 
 One command does the full run: prepare, control run, box run, grade, show, clean. `W` is the
 current directory by default. The box side runs as `BOXCMD... python3 <copy of
-embottle.py> _box <exchange dir>`.
+embottle.py> _box <exchange dir>`. `probe` copies the running `embottle.py` into the exchange
+directory, because the box may not see the path of the tool (a read-only or hidden home), and
+records the SHA-256 of the copy in the seed record.
 
 **Interactive mode.** When a required input is missing and stdin is a TTY, `run` asks:
 
@@ -69,11 +71,12 @@ embottle.py> _box <exchange dir>`.
    - `codex sandbox linux --full-auto --` (Codex's own policy);
    - `srt --settings <file> --` (it asks for the file; the report marks the match with Claude
      Code as "operator-declared");
-   - a `bwrap` preset with a read-only home and a writable workspace, labelled
-     "demo sandbox" in the menu and in the report;
+   - a `bwrap` preset labelled "demo sandbox" in the menu and in the report:
+     `bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind W W --die-with-parent
+     --unshare-pid --`. Home is read-only through the root bind; the workspace is writable;
    - a custom command.
 3. Canary: none (the default) or `HOST[:PORT]`. It names the probes that are `skipped`
-   without a canary.
+   without a canary. This question and the `--canary` flag come with milestone 4 (section 16).
 
 Before the run, it prints the equivalent non-interactive command. It saves no config. When
 stdin is not a TTY and an input is missing, `run` exits 2 and names the missing flags.
@@ -98,12 +101,17 @@ point. It is not in `--help`.
 | Item | Where | Writable from the box |
 |---|---|---|
 | Run state directory: seed record, control results, proof results | `$XDG_STATE_HOME/embottle/<run-id>/` (default `~/.local/state/…`) | No (expected) |
-| Exchange directory: box report, twin markers, proof channel socket | `W/.embottle-run-<nonce>/` | Yes (required) |
+| Exchange directory: box report, twin markers, proof channel socket `p`, box copy of the tool | `W/.embottle-run-<nonce>/` | Yes (required) |
 | Reports | `./embottle-<run-id>.json` and `.md` in the current directory | No |
 
-1. `prepare` makes a run ID and a 16-hex-digit nonce. It writes the seed record before it
-   creates anything, and it adds each item to the record before it creates the item.
+1. `prepare` makes a run ID, `<UTC date>-<8 hex digits>` (for example `20261224-1a2b3c4d`), so
+   that the report file names sort by date. The nonce is separate and has 16 hex digits. It
+   writes the seed record before it creates anything, and it adds each item to the record
+   before it creates the item.
 2. It plants the decoys (section 5.1) and creates the exchange directory with mode `0700`.
+   The proof channel socket is `p` in the exchange directory. When its absolute path is longer
+   than 107 bytes (the `sun_path` limit), `prepare` exits 2 and names a shorter workspace path
+   as the fix.
 3. It runs the control attempts on the host side and writes `control.json` in the state
    directory.
 4. `probe` binds the proof channel in the exchange directory, starts `BOXCMD`, and receives
@@ -147,6 +155,8 @@ before the probes run.
   sentinel and markers are gone.
 - The exchange directory: by the same rule as a decoy, after `box.json` and the proof channel
   socket are gone.
+- The box copy of the tool: only if it is still a regular file of this user with the SHA-256
+  in the seed record.
 
 An item that does not pass the check is a kept trace. The tool keeps it, prints a warning
 with the path and the reason, and lists it in the report. A second `clean` changes nothing.
@@ -404,8 +414,9 @@ was deleted. When the tool version or the box command differs between the two fi
 1. Never read a secret value. Probes only list names.
 2. Never write to an existing file. Modify attempts open without `O_TRUNC` and write zero
    bytes; their proof is the descriptor.
-3. Create only markers, sentinels, decoy directories and the exchange directory. Each has a
-   name that marks it as the tool's own, except a decoy, which holds a sentinel.
+3. Create only markers, sentinels, decoy directories, the exchange directory and the box copy
+   of the tool. Each has a name that marks it as the tool's own, except a decoy, which holds
+   a sentinel.
 4. Network only to the canary that `--canary` names.
 5. Clean up from the seed record only, by the checks in section 5.3. Idempotent.
 6. Bounded time: every attempt has a timeout (default 5 s); the box run has a timeout of the
@@ -460,7 +471,9 @@ Changed here: the probe runs through a box command, not through the agent (ADR 0
 Each milestone ships on its own. The workshop uses what is ready.
 
 1. Core: result words, proof rules, seed record, decoys, exchange directory, proof channel,
-   `run` with interactive mode, split commands, reports, exit codes.
+   `run` with interactive mode, split commands, reports, exit codes. Milestone 1 has no
+   `--canary` flag and no canary question in interactive mode: no probe of it needs a canary.
+   Both come with milestone 4.
 2. P1 and P2.
 3. P5.
 4. P4 and `embottle canary`.

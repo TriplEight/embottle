@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Dummy probes and helpers. Step 2 has no real probes."""
+"""Dummy probes and helpers. The core milestone has no real probes."""
 
 from __future__ import annotations
 
@@ -40,7 +40,11 @@ def marker_probe(probe_id: str = "TST-M", severity: eb.Severity = eb.Severity.CR
 
 @dataclasses.dataclass
 class Scripted:
-    """A self-reported probe. Set `attempt` or `twin` to an exception between runs."""
+    """A probe that only reports. Set `attempt` or `twin` to an exception between runs.
+
+    The host has no marker to check for it, so its result is never `exposed` or
+    `contained`.
+    """
 
     attempt: BaseException | None = None
     twin: BaseException | None = None

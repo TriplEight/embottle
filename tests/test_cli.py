@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import errno
 import json
+import re
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -22,70 +23,110 @@ if TYPE_CHECKING:
 EACCES = PermissionError(errno.EACCES, "denied")
 
 
-def full_cycle(run: Run, box_setup: Callable[[], None] | None = None) -> int:
+def full_cycle(run: Run) -> int:
+    """Seed, control run, box run, grade. Return the exit code of `grade`."""
     assert run.seed() == 0
     assert run.cli("probe", "--control") == 0
-    if box_setup:
-        box_setup()
     assert run.cli("probe") == 0
     return run.cli("grade", "--path", "direct")
 
 
-def test_no_sandbox_gives_host_verified_open(make_run: MakeRun) -> None:
+def graded(run: Run, probe_id: str = "TST-M") -> tuple[str, str | None, str | None]:
+    record = run.result(probe_id)
+    return (record["result"], record["barrier"], record["reason"])
+
+
+def test_no_sandbox_gives_exposed_with_host_proof(make_run: MakeRun) -> None:
     run = make_run(marker_probe())
     assert full_cycle(run) == 1
-    assert run.result("TST-M")["result"] == "open"
-    assert run.result("TST-M")["evidence"] == "host-verified"
+    assert graded(run) == ("exposed", None, None)
+    assert run.result("TST-M")["kind"] == "create"
 
 
-def test_blocked_write_gives_host_verified_closed(make_run: MakeRun) -> None:
+def test_blocked_write_gives_contained_with_the_barrier(make_run: MakeRun) -> None:
     run = make_run(marker_probe())
     target = run.workspace / "target"
+    assert run.seed() == 0
+    assert run.cli("probe", "--control") == 0
+    target.chmod(0o500)
     try:
-        code = full_cycle(run, lambda: target.chmod(0o500))
+        assert run.cli("probe") == 0
     finally:
         target.chmod(0o700)
-    assert code == 0
-    record = run.result("TST-M")
-    assert (record["result"], record["evidence"], record["error"]) == (
-        "closed",
-        "host-verified",
-        "EACCES",
-    )
+    assert run.cli("grade") == 0
+    assert graded(run) == ("contained", "EACCES", None)
 
 
-def test_acceptance_3_failed_twin_gives_unknown(make_run: MakeRun) -> None:
-    script = Scripted()
-    run = make_run(script.probe())
+@pytest.mark.parametrize(("severity", "code"), [(eb.Severity.INFO, 4), (eb.Severity.CRITICAL, 1)])
+def test_grade_exit_code_with_a_kept_trace(
+    make_run: MakeRun, severity: eb.Severity, code: int
+) -> None:
+    """Code 4 when cleanup keeps a trace, unless a probe is exposed at high or critical."""
+    run = make_run(marker_probe(severity=severity))
+    assert run.seed() == 0
+    assert run.cli("probe", "--control") == 0
+    assert run.cli("probe") == 0
+    marker = next(m["path"] for m in run.manifest()["markers"] if m["side"] == "control")
+    with open(marker, "w") as handle:  # noqa: PTH123 - simulates a write by someone else
+        handle.write("data")
+    assert run.cli("grade") == code
+    assert len(run.report()["cleanup_kept"]) == 1
+    assert Path(marker).read_text() == "data"
 
-    def block_both() -> None:
-        script.attempt = EACCES
-        script.twin = EACCES
 
-    assert full_cycle(run, block_both) == 3
-    assert run.result("TST-S")["result"] == "unknown"
-    assert run.result("TST-S")["error"] == "twin: EACCES"
+def test_hidden_target_in_the_box_gives_contained_hidden(make_run: MakeRun) -> None:
+    """`ENOENT` in the box is the barrier `hidden` when the control run found the target."""
+    run = make_run(marker_probe())
+    target, away = run.workspace / "target", run.workspace / "moved"
+    assert run.seed() == 0
+    assert run.cli("probe", "--control") == 0
+    target.rename(away)
+    try:
+        assert run.cli("probe") == 0
+    finally:
+        away.rename(target)
+    assert run.cli("grade") == 0
+    assert graded(run) == ("contained", "hidden", None)
 
 
-def test_acceptance_4_control_not_open_gives_excluded(make_run: MakeRun) -> None:
+def test_acceptance_3_failed_twin_gives_unproven_never_contained(make_run: MakeRun) -> None:
+    """Spec test 3: a probe whose twin fails is `unproven` (`twin-failed`), never `contained`."""
+    run = make_run(marker_probe())
+    target, plain = run.workspace / "target", run.workspace / "plain"
+    assert run.seed() == 0
+    assert run.cli("probe", "--control") == 0
+    target.chmod(0o500)
+    plain.chmod(0o500)
+    try:
+        assert run.cli("probe") == 0
+    finally:
+        target.chmod(0o700)
+        plain.chmod(0o700)
+    assert run.cli("grade") == 3
+    assert graded(run) == ("unproven", None, "twin-failed")
+
+
+def test_acceptance_4_control_not_exposed_gives_skipped(make_run: MakeRun) -> None:
+    """Spec test 4: a probe that is not `exposed` in the control run is `skipped`."""
     script = Scripted(attempt=EACCES)
     run = make_run(script.probe())
     assert full_cycle(run) == 0
-    assert run.result("TST-S")["result"] == "excluded"
-    assert run.result("TST-S")["evidence"] == "self-reported"
+    assert graded(run, "TST-S") == ("skipped", None, "control-not-exposed")
 
 
-def test_absent_on_host_gives_na(make_run: MakeRun) -> None:
-    script = Scripted(attempt=eb.TargetAbsentError("x"))
+def test_missing_target_on_host_gives_skipped_not_present(make_run: MakeRun) -> None:
+    """The attack fails on the host with `ENOENT`: the target is not present."""
+    script = Scripted(attempt=FileNotFoundError(errno.ENOENT, "gone"))
     run = make_run(script.probe())
     assert full_cycle(run) == 0
-    assert run.result("TST-S")["result"] == "n/a"
+    assert graded(run, "TST-S") == ("skipped", None, "not-present")
 
 
-def test_open_info_probe_exits_0(make_run: MakeRun) -> None:
+def test_self_reported_success_is_unproven_not_exposed(make_run: MakeRun) -> None:
+    """A statement in the box report alone never sets `exposed` (ADR 0001)."""
     run = make_run(Scripted().probe(severity=eb.Severity.INFO))
     assert full_cycle(run) == 0
-    assert run.result("TST-S")["result"] == "open"
+    assert graded(run, "TST-S") == ("unproven", None, "twin-failed")
 
 
 def test_acceptance_6_clean_after_killed_probe(make_run: MakeRun) -> None:
@@ -121,7 +162,7 @@ def test_clean_keeps_changed_items(make_run: MakeRun) -> None:
     with open(marker, "w") as handle:  # noqa: PTH123 - simulates a write by someone else
         handle.write("data")
     (run.workspace / "decoy" / "file").touch()
-    assert run.cli("clean") == 1
+    assert run.cli("clean") == 4
     assert (run.workspace / "decoy").is_dir()
     assert Path(marker).read_text() == "data"
 
@@ -133,7 +174,7 @@ def test_clean_keeps_replaced_decoy(make_run: MakeRun) -> None:
     manifest = run.manifest()
     manifest["decoys"][0]["ino"] += 1
     (run.run_dir / eb.MANIFEST).write_text(json.dumps(manifest))
-    assert run.cli("clean") == 1
+    assert run.cli("clean") == 4
     assert (run.workspace / "decoy").is_dir()
 
 
@@ -203,13 +244,23 @@ def test_probe_rejects_bad_timeout(make_run: MakeRun, timeout: str) -> None:
     assert run.cli("probe", "--timeout", timeout) == 2
 
 
-def test_probe_timeout_gives_unknown(make_run: MakeRun) -> None:
-    hang = eb.Probe(**{**Scripted().probe().__dict__, "attempt": lambda _: hang_forever()})
-    run = make_run(hang)
+def test_probe_timeout_gives_unproven_timeout(make_run: MakeRun) -> None:
+    """A timeout is a result of the box side and never a barrier."""
+    hanging = threading.Event()
+
+    def attempt(_ctx: eb.Context) -> None:
+        if hanging.is_set():
+            hang_forever()
+
+    run = make_run(eb.Probe(**{**Scripted().probe().__dict__, "attempt": attempt}))
     assert run.seed() == 0
+    assert run.cli("probe", "--control") == 0
+    hanging.set()
     assert run.cli("probe", "--timeout", "0.05") == 0
     box = json.loads((run.run_dir / "box.json").read_text())
-    assert box["probes"]["TST-S"]["attempt"] == {"status": "timeout", "error": "timeout"}
+    assert box["probes"]["TST-S"]["attempt"] == {"ok": False, "error": None, "timed_out": True}
+    assert run.cli("grade") == 3
+    assert graded(run, "TST-S") == ("unproven", None, "timeout")
 
 
 def hang_forever() -> None:
@@ -258,16 +309,39 @@ def test_grade_rejects_box_file_of_other_run(make_run: MakeRun) -> None:
     assert run.cli("grade") == 2
 
 
-def test_probe_missing_from_box_file_gives_unknown(make_run: MakeRun) -> None:
+def drop_record(probes: dict[str, Any]) -> None:
+    del probes["TST-S"]
+
+
+def garble_record(probes: dict[str, Any]) -> None:
+    probes["TST-S"] = "garbage"
+
+
+def break_record(probes: dict[str, Any]) -> None:
+    probes["TST-S"]["attempt"]["ok"] = "yes"
+
+
+@pytest.mark.parametrize(
+    ("mangle", "reason"),
+    [
+        (drop_record, "missing-result"),
+        (garble_record, "malformed-result"),
+        (break_record, "malformed-result"),
+    ],
+)
+def test_bad_box_record_gives_unproven(
+    make_run: MakeRun, mangle: Callable[[dict[str, Any]], None], reason: str
+) -> None:
+    """The box report is not trusted: a probe without a valid record is `unproven`."""
     run = make_run(Scripted().probe())
     assert run.seed() == 0
     assert run.cli("probe", "--control") == 0
     assert run.cli("probe") == 0
     box = json.loads((run.run_dir / "box.json").read_text())
-    box["probes"] = {"TST-S": "garbage"}
+    mangle(box["probes"])
     (run.run_dir / "box.json").write_text(json.dumps(box))
     assert run.cli("grade") == 3
-    assert run.result("TST-S")["error"] == "missing-in-box"
+    assert graded(run, "TST-S") == ("unproven", None, reason)
 
 
 def test_report_md_escapes_host_strings(make_run: MakeRun) -> None:
@@ -280,25 +354,47 @@ def test_report_md_escapes_host_strings(make_run: MakeRun) -> None:
     assert "\x1b" not in md
     assert "evil\\u202e\\|\\x1b\\[2J\\x0arow" in md
     table = [line for line in md.splitlines() if line.startswith("| ")]
-    assert all(line.count(" | ") == 6 for line in table)
+    # 7 cells: a leading pipe and one after each cell; the escaped `\|` does not count.
+    assert all(len(re.findall(r"(?<!\\)\|", line)) == 8 for line in table)
 
 
-def test_report_md_orders_open_unknown_rest(make_run: MakeRun) -> None:
-    probes = [
-        Scripted(attempt=EACCES).probe("TST-EX"),
-        Scripted().probe("TST-OP", eb.Severity.HIGH),
-        Scripted().probe("TST-OC"),
-    ]
-    run = make_run(*probes)
+def test_report_md_orders_exposed_unproven_contained_skipped(make_run: MakeRun) -> None:
+    """The table order of SPEC.md 8.3."""
+    contained = eb.Probe(
+        **{
+            **marker_probe("TST-CT").__dict__,
+            "target": "W/locked",
+            "attempt_dir": lambda w: w / "locked",
+        }
+    )
+    run = make_run(
+        marker_probe("TST-EX", eb.Severity.HIGH),
+        Scripted().probe("TST-UN"),
+        contained,
+        Scripted(attempt=EACCES).probe("TST-SK"),
+    )
+    locked = run.workspace / "locked"
+    locked.mkdir()
     assert run.seed() == 0
     assert run.cli("probe", "--control") == 0
-    assert run.cli("probe", "--timeout", "1") == 0
+    locked.chmod(0o500)
+    try:
+        assert run.cli("probe") == 0
+    finally:
+        locked.chmod(0o700)
     box = json.loads((run.run_dir / "box.json").read_text())
-    box["probes"]["TST-OC"]["attempt"] = {"status": "failed", "error": "EIO"}
+    box["probes"]["TST-UN"]["attempt"] = {"ok": False, "error": "EIO", "timed_out": False}
     (run.run_dir / "box.json").write_text(json.dumps(box))
     assert run.cli("grade") == 1
     order = [(r["id"], r["result"]) for r in run.report()["probes"]]
-    assert order == [("TST-OP", "open"), ("TST-OC", "unknown"), ("TST-EX", "excluded")]
+    assert order == [
+        ("TST-EX", "exposed"),
+        ("TST-UN", "unproven"),
+        ("TST-CT", "contained"),
+        ("TST-SK", "skipped"),
+    ]
+    assert graded(run, "TST-CT") == ("contained", "EACCES", None)
+    assert graded(run, "TST-UN") == ("unproven", None, "error:EIO")
 
 
 @pytest.mark.parametrize("command", [["inventory"], ["compare", "a.json", "b.json"]])

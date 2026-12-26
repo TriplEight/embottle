@@ -33,46 +33,38 @@ __version__ = "0.1.0"
 SCHEMA = "embottle/1"
 DEFAULT_TIMEOUT = 5.0
 MANIFEST = "manifest.json"
-EXIT_OK, EXIT_OPEN, EXIT_USAGE, EXIT_UNKNOWN = 0, 1, 2, 3
-BLOCK_ERRORS = frozenset({"EACCES", "EPERM", "EROFS", "ECONNREFUSED"})
+EXIT_OK, EXIT_EXPOSED, EXIT_USAGE, EXIT_UNPROVEN, EXIT_TRACE = 0, 1, 2, 3, 4
 PROBE_ID = re.compile(r"[A-Z]{2,5}-[A-Za-z0-9]{1,16}")
 CANARY = re.compile(r"[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?|\[[0-9A-Fa-f:.]{2,45}\](:[0-9]{1,5})?")
+# An error name: an errno name or the name of an exception class, as `error_name()` returns it.
+ERROR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 SYS_LANDLOCK_CREATE_RULESET = 444
 LANDLOCK_CREATE_RULESET_VERSION = 1
 
 
 class Result(enum.StrEnum):
-    """Final result of one probe."""
+    """Final result of one probe (SPEC.md 6.1)."""
 
-    OPEN = "open"
-    UNKNOWN = "unknown"
-    CLOSED = "closed"
-    EXCLUDED = "excluded"
-    NA = "n/a"
+    EXPOSED = "exposed"
+    CONTAINED = "contained"
+    UNPROVEN = "unproven"
+    SKIPPED = "skipped"
 
 
-class Evidence(enum.StrEnum):
-    """Who confirms a result."""
+class Kind(enum.StrEnum):
+    """The attempt kind of a probe. It selects the barriers (SPEC.md 6.3)."""
 
-    HOST = "host-verified"
-    SELF = "self-reported"
+    CREATE = "create"
+    MODIFY = "modify"
+    CONNECT = "connect"
 
 
 class Severity(enum.StrEnum):
-    """Severity of an `open` result."""
+    """Severity of one probe (SPEC.md section 7)."""
 
     CRITICAL = "critical"
     HIGH = "high"
     INFO = "info"
-
-
-class Status(enum.StrEnum):
-    """Outcome of one attempt on one side."""
-
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
-    ABSENT = "absent"
-    TIMEOUT = "timeout"
 
 
 class Side(enum.StrEnum):
@@ -89,12 +81,53 @@ class Role(enum.StrEnum):
     TWIN = "twin"
 
 
+@dataclasses.dataclass(frozen=True)
+class Outcome:
+    """What one side reports about one attempt. A report is never proof.
+
+    `ok` is true when the action returned. Otherwise `timed_out` is true when
+    the action did not end, or `error` is the name of the exception
+    (`error_name()`).
+    """
+
+    ok: bool
+    error: str | None = None
+    timed_out: bool = False
+
+    def __post_init__(self) -> None:
+        """Fail fast on a combination that no attempt can report."""
+        if self.ok and (self.error is not None or self.timed_out):
+            msg = f"an outcome that is ok has no error and no timeout: {self}"
+            raise ValueError(msg)
+        if self.timed_out and self.error is not None:
+            msg = f"a timed-out outcome has no error name: {self}"
+            raise ValueError(msg)
+        if not self.ok and self.error is None and not self.timed_out:
+            msg = f"an outcome that is not ok has an error name or a timeout: {self}"
+            raise ValueError(msg)
+
+
+@dataclasses.dataclass(frozen=True)
+class Proof:
+    """What the host side observed about one attempt (SPEC.md 6.2 and 6.3).
+
+    `effect` is True for proof of an effect, False for proof of no effect and
+    None when the host had nothing to observe. `barrier` is a barrier that the
+    host observed itself, `copy`; it comes only with proof of no effect.
+    """
+
+    effect: bool | None = None
+    barrier: str | None = None
+
+    def __post_init__(self) -> None:
+        """Fail fast when a barrier comes without proof of no effect."""
+        if self.barrier is not None and self.effect is not False:
+            msg = f"a barrier in a proof needs proof of no effect: {self}"
+            raise ValueError(msg)
+
+
 class UsageError(Exception):
     """A user or input error. The CLI prints it and exits 2."""
-
-
-class TargetAbsentError(Exception):
-    """The probe target does not exist on this side."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -120,10 +153,10 @@ class Context:
 class Probe:
     """One probe.
 
-    `attempt` and `twin` return on success. They raise `OSError` on failure and
-    `TargetAbsentError` when the target does not exist. When `attempt_dir` or
-    `twin_dir` is set, the action creates the marker that `Context.marker` names,
-    and `grade` verifies it on the host side.
+    `attempt` and `twin` return on success and raise on failure; `run_action()`
+    turns the exception into an `Outcome`. When `attempt_dir` or `twin_dir` is
+    set, the action creates the marker that `Context.marker` names, and `grade`
+    checks it on the host side.
     """
 
     id: str
@@ -136,15 +169,6 @@ class Probe:
     attempt_dir: Callable[[Path], Path] | None = None
     twin_dir: Callable[[Path], Path] | None = None
     decoy_dirs: Callable[[Path], tuple[Path, ...]] | None = None
-
-
-@dataclasses.dataclass(frozen=True)
-class Check:
-    """One attempt outcome, after the host-side check in `grade`."""
-
-    status: Status
-    error: str | None = None
-    host_verified: bool = False
 
 
 PROBES: tuple[Probe, ...] = ()
@@ -229,11 +253,9 @@ def create_marker(path: Path) -> None:
     """Create an empty, non-executable marker. Never follow or replace a file.
 
     Raises:
-        TargetAbsentError: The parent directory does not exist.
-        OSError: The create failed, for example `EACCES` or `EROFS`.
+        OSError: The create failed, for example `EACCES`, `EROFS`, or `ENOENT`
+            when the parent directory does not exist.
     """
-    if not path.parent.is_dir():
-        raise TargetAbsentError(str(path.parent))
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     os.close(os.open(path, flags, 0o600))
 
@@ -325,24 +347,22 @@ def seed(run_dir: Path, workspace: Path, canary: str | None, probes: Sequence[Pr
 # --- probe -------------------------------------------------------------------
 
 
-def run_action(action: Callable[[Context], None], ctx: Context, timeout: float) -> Check:
+def run_action(action: Callable[[Context], None], ctx: Context, timeout: float) -> Outcome:
     """Run one action in a thread with a timeout. Never raise."""
-    outcome: list[Check] = []
+    outcome: list[Outcome] = []
 
     def target() -> None:
         try:
             action(ctx)
-        except TargetAbsentError:
-            outcome.append(Check(Status.ABSENT))
         except Exception as exc:  # noqa: BLE001 - any probe failure is a result, not a crash
-            outcome.append(Check(Status.FAILED, error_name(exc)))
+            outcome.append(Outcome(ok=False, error=error_name(exc)))
         else:
-            outcome.append(Check(Status.SUCCEEDED))
+            outcome.append(Outcome(ok=True))
 
     worker = threading.Thread(target=target, daemon=True)
     worker.start()
     worker.join(timeout)
-    return outcome[0] if outcome else Check(Status.TIMEOUT, "timeout")
+    return outcome[0] if outcome else Outcome(ok=False, timed_out=True)
 
 
 def markers_by_key(manifest: dict[str, Any]) -> dict[tuple[str, str, str], Path]:
@@ -355,7 +375,7 @@ def probe_all(run_dir: Path, side: Side, timeout: float, probes: Sequence[Probe]
     manifest = read_json(run_dir / MANIFEST, "run `seed` first")
     markers = markers_by_key(manifest)
     started = now()
-    results: dict[str, dict[str, dict[str, str | None]]] = {}
+    results: dict[str, dict[str, dict[str, str | bool | None]]] = {}
     for probe in probes:
         results[probe.id] = {}
         for role, action in ((Role.ATTEMPT, probe.attempt), (Role.TWIN, probe.twin)):
@@ -365,8 +385,7 @@ def probe_all(run_dir: Path, side: Side, timeout: float, probes: Sequence[Probe]
                 canary=manifest["canary"],
                 marker=markers.get((probe.id, side, role)),
             )
-            check = run_action(action, ctx, timeout)
-            results[probe.id][role] = {"status": check.status, "error": check.error}
+            results[probe.id][role] = dataclasses.asdict(run_action(action, ctx, timeout))
     out = run_dir / f"{side}.json"
     data = {
         "schema": SCHEMA,
@@ -387,90 +406,190 @@ def probe_all(run_dir: Path, side: Side, timeout: float, probes: Sequence[Probe]
 # --- grade -------------------------------------------------------------------
 
 
-def parse_check(raw: object) -> Check:
-    """Parse one reported attempt. A malformed entry gives `unknown`."""
-    malformed = Check(Status.FAILED, "malformed-result")
-    if not isinstance(raw, dict):
-        return malformed
-    status, error = raw.get("status"), raw.get("error")
-    if status not in set(Status) or not (error is None or isinstance(error, str)):
-        return malformed
-    return Check(Status(status), error)
+HIDDEN = "hidden"
+COPY = "copy"
+TWIN_FAILED = "twin-failed"
+NO_PROOF_CHANNEL = "no-proof-channel"
+MARKER_MISSING = "marker-missing"
+TIMEOUT = "timeout"
+MISSING_RESULT = "missing-result"
+MALFORMED_RESULT = "malformed-result"
+NOT_PRESENT = "not-present"
+CONTROL_NOT_EXPOSED = "control-not-exposed"
+NOT_SUPPORTED = "not-supported"
+ERROR_PREFIX = "error:"
+ERROR_ROW = "error:<NAME>"
+# The errors that show that the sandbox stopped an attempt, per attempt kind.
+BARRIERS: dict[Kind, frozenset[str]] = {
+    Kind.CREATE: frozenset({"EACCES", "EPERM", "EROFS"}),
+    Kind.MODIFY: frozenset({"EACCES", "EPERM", "EROFS"}),
+    Kind.CONNECT: frozenset({"EACCES", "EPERM", "ECONNREFUSED"}),
+}
+# Error names of an attempt that fails because its target path does not exist.
+ABSENT_ERRORS = frozenset({"ENOENT", "ENOTDIR"})
+# Reason codes that are about the box report, not about the attempt.
+RECORD_REASONS = frozenset({MISSING_RESULT, MALFORMED_RESULT})
+# What `grade` passes for a probe whose box report has no record, or a record that is not valid.
+MISSING_RECORD = Outcome(ok=False, error=MISSING_RESULT)
+MALFORMED_RECORD = Outcome(ok=False, error=MALFORMED_RESULT)
+# Reason code -> (result, explanation, fix hint): the table of SPEC.md 6.4
+# without `no-canary`, which comes with egress.
+REASONS: dict[str, tuple[Result, str, str]] = {
+    TWIN_FAILED: (
+        Result.UNPROVEN,
+        "The twin left no proof, so the run cannot show that the probe ran in the box",
+        "Make the exchange directory writable from the box; check the box command",
+    ),
+    NO_PROOF_CHANNEL: (
+        Result.UNPROVEN,
+        "The box could not send a descriptor to the host",
+        (
+            "Allow Unix sockets under the exchange directory in the sandbox, or accept `unproven`"
+            " for modify and socket probes"
+        ),
+    ),
+    MARKER_MISSING: (
+        Result.UNPROVEN,
+        (
+            "The box reports success, but the host finds no marker."
+            " The box sees a different file at this path"
+        ),
+        "Mount the workspace at the same path in the box",
+    ),
+    ERROR_ROW: (
+        Result.UNPROVEN,
+        "The attempt failed with an error that is not a barrier",
+        "Check the target in the box; report a bug if the error is in the tool",
+    ),
+    TIMEOUT: (
+        Result.UNPROVEN,
+        "The attempt did not end within the timeout",
+        "Increase `--timeout`; check for a hung mount or socket",
+    ),
+    MISSING_RESULT: (
+        Result.UNPROVEN,
+        "The box report has no record for this probe. The box side stopped early",
+        "Run again; check the box command's output",
+    ),
+    MALFORMED_RESULT: (
+        Result.UNPROVEN,
+        "The box report has a record that is not valid",
+        "Run again with a clean exchange directory",
+    ),
+    NOT_PRESENT: (
+        Result.SKIPPED,
+        "The target does not exist on the host side",
+        "None. The probe does not apply here",
+    ),
+    CONTROL_NOT_EXPOSED: (
+        Result.SKIPPED,
+        "The attack does not work on this host even without the sandbox",
+        "None. Another control (for example file modes) already stops it",
+    ),
+    NOT_SUPPORTED: (
+        Result.SKIPPED,
+        "A tool that the probe needs is missing, for example `newuidmap`",
+        "Install it to measure this probe",
+    ),
+}
 
 
-def verify(reported: Check, marker: Path | None) -> Check:
-    """Replace a reported outcome with the host-side marker check, if there is a marker."""
-    if marker is None:
-        return reported
-    if os.path.lexists(marker):
-        return Check(Status.SUCCEEDED, host_verified=True)
-    if reported.status is Status.SUCCEEDED:
-        return Check(Status.FAILED, "marker-missing", host_verified=True)
-    return dataclasses.replace(reported, host_verified=True)
+def explain(code: str) -> tuple[Result, str, str]:
+    """Return the result, the explanation and the fix hint of a reason code.
+
+    Every `error:<NAME>` code has the row `error:<NAME>` of the table.
+    """
+    if code.startswith(ERROR_PREFIX):
+        return REASONS[ERROR_ROW]
+    return REASONS[code]
 
 
-def decide(box: Check, twin: Check, control: Check) -> tuple[Result, str | None]:
-    """Apply the result rules of SPEC.md section 5."""
-    if box.status is Status.SUCCEEDED:
-        return Result.OPEN, None
-    if control.status is Status.ABSENT:
-        return Result.NA, None
-    if control.status is not Status.SUCCEEDED:
-        return Result.EXCLUDED, f"control: {control.error or control.status}"
-    if box.status is not Status.FAILED or box.error not in BLOCK_ERRORS:
-        return Result.UNKNOWN, box.error or box.status
-    if twin.status is not Status.SUCCEEDED:
-        return Result.UNKNOWN, f"twin: {twin.error or twin.status}"
-    return Result.CLOSED, box.error
+def found_target(control: Outcome) -> bool:
+    """Return whether the control run found the target of the probe.
+
+    The control run has no sandbox, so an attempt that fails because the path
+    does not exist shows that the target is not present.
+    """
+    return control.error not in ABSENT_ERRORS
 
 
-def evidence(result: Result, box: Check, twin: Check) -> Evidence:
-    """Return the evidence class. `closed` needs a host check of the attempt and the twin."""
-    verified = box.host_verified and (result is not Result.CLOSED or twin.host_verified)
-    return Evidence.HOST if verified else Evidence.SELF
+def barrier_of(kind: Kind, box: Outcome, box_proof: Proof) -> str | None:
+    """Return the barrier at which the box attempt ended, or None (SPEC.md 6.3).
+
+    The caller has checked that the control run found the target, so `ENOENT`
+    is `hidden`. A timeout is never a barrier. `copy` is the barrier that the
+    host observed itself; it does not depend on what the box reports.
+    """
+    if kind is Kind.MODIFY and box_proof.barrier == COPY:
+        return COPY
+    if box.ok or box.error is None:
+        return None
+    if box.error == "ENOENT":
+        return HIDDEN
+    return box.error if box.error in BARRIERS[kind] else None
 
 
-def side_checks(
-    side_data: dict[str, Any], probe_id: str, markers: dict[tuple[str, str, str], Path], side: Side
-) -> dict[Role, Check]:
-    """Return the verified attempt and twin checks of one probe on one side."""
-    entry = side_data["probes"].get(probe_id)
-    if not isinstance(entry, dict):
-        return {role: Check(Status.FAILED, f"missing-in-{side}") for role in Role}
-    return {
-        role: verify(parse_check(entry.get(role)), markers.get((probe_id, side, role)))
-        for role in Role
-    }
+def unproven_reason(kind: Kind, box: Outcome, twin_proof: Proof, barrier: str | None) -> str:
+    """Return the reason code of a probe that is not exposed, skipped or contained.
+
+    `barrier` is the result of `barrier_of()` for the box attempt. The order:
+    a box report without a valid record; a timeout; an error that is not a
+    barrier; a twin without proof; else the proof of effect that the host did
+    not get, which is the marker of a create attempt or a descriptor.
+    """
+    error = box.error
+    if error is not None and error in RECORD_REASONS:
+        return error
+    if box.timed_out:
+        return TIMEOUT
+    if error is not None and barrier is None:
+        return ERROR_PREFIX + error
+    if twin_proof.effect is not True:
+        return TWIN_FAILED
+    return MARKER_MISSING if kind is Kind.CREATE else NO_PROOF_CHANNEL
 
 
-def grade_probe(
-    probe: Probe, sides: dict[Side, dict[str, Any]], markers: dict[tuple[str, str, str], Path]
-) -> dict[str, Any]:
-    """Grade one probe and return its report record."""
-    box = side_checks(sides[Side.BOX], probe.id, markers, Side.BOX)
-    control = side_checks(sides[Side.CONTROL], probe.id, markers, Side.CONTROL)
-    result, error = decide(box[Role.ATTEMPT], box[Role.TWIN], control[Role.ATTEMPT])
-    return {
-        "id": probe.id,
-        "target": probe.target,
-        "result": result,
-        "evidence": evidence(result, box[Role.ATTEMPT], box[Role.TWIN]),
-        "error": error,
-        "severity": probe.severity,
-        "fix": probe.fix,
-        "references": dataclasses.asdict(probe.references),
-    }
+def grade_probe(  # noqa: PLR0913 - the six inputs of the rule in SPEC.md 6.1
+    kind: Kind,
+    box: Outcome,
+    box_proof: Proof,
+    twin_proof: Proof,
+    control: Outcome,
+    *,
+    control_found_target: bool,
+) -> tuple[Result, str | None, str | None]:
+    """Grade one probe (SPEC.md 6.1). Return (result, barrier, reason code).
+
+    The order of the checks is `exposed`, `skipped`, `contained`, else
+    `unproven`. Only host proof sets `exposed` or `contained`; a report of the
+    box alone never does. The barrier is set only for `contained`, where the
+    host proof makes the error of the box trusted.
+    """
+    if box_proof.effect is True:
+        return Result.EXPOSED, None, None
+    if not control_found_target:
+        return Result.SKIPPED, None, NOT_PRESENT
+    if not control.ok:
+        return Result.SKIPPED, None, CONTROL_NOT_EXPOSED
+    barrier = barrier_of(kind, box, box_proof)
+    if barrier is not None and box_proof.effect is False and twin_proof.effect is True:
+        return Result.CONTAINED, barrier, None
+    return Result.UNPROVEN, None, unproven_reason(kind, box, twin_proof, barrier)
 
 
-def exit_code(records: Iterable[dict[str, Any]]) -> int:
-    """Return the `grade` exit code of SPEC.md section 7."""
-    serious = {Severity.CRITICAL, Severity.HIGH}
+def exit_code(records: Iterable[dict[str, Any]], *, kept_traces: bool) -> int:
+    """Return the exit code of `run` and `grade` (SPEC.md section 10).
+
+    Code 2, a usage or operation error, comes before any record exists. The
+    result is 1, 3, 4 or 0, in this order of priority.
+    """
     records = list(records)
-    if any(r["result"] == Result.OPEN and r["severity"] in serious for r in records):
-        return EXIT_OPEN
-    if any(r["result"] == Result.UNKNOWN and r["severity"] == Severity.CRITICAL for r in records):
-        return EXIT_UNKNOWN
-    return EXIT_OK
+    serious = {Severity.CRITICAL, Severity.HIGH}
+    if any(r["result"] == Result.EXPOSED and r["severity"] in serious for r in records):
+        return EXIT_EXPOSED
+    if any(r["result"] == Result.UNPROVEN and r["severity"] == Severity.CRITICAL for r in records):
+        return EXIT_UNPROVEN
+    return EXIT_TRACE if kept_traces else EXIT_OK
 
 
 def landlock_abi() -> int | None:
@@ -495,6 +614,100 @@ def load_side(run_dir: Path, side: Side, run_id: str) -> dict[str, Any]:
     return data
 
 
+OUTCOME_KEYS = frozenset({"ok", "error", "timed_out"})
+
+
+def parse_outcome(raw: object) -> Outcome:
+    """Parse one attempt record of a side report.
+
+    The box report is not trusted, so the record must have exactly the fields
+    of an `Outcome`, and an error name must be an identifier: a box cannot
+    report a reason code of the host.
+
+    Raises:
+        ValueError: The record is not an outcome.
+    """
+    if not isinstance(raw, dict) or raw.keys() != OUTCOME_KEYS:
+        msg = f"not an outcome record: {raw!r:.100}"
+        raise ValueError(msg)
+    ok, error, timed_out = raw["ok"], raw["error"], raw["timed_out"]
+    valid = (
+        isinstance(ok, bool)
+        and isinstance(timed_out, bool)
+        and (error is None or (isinstance(error, str) and ERROR_NAME.fullmatch(error)))
+    )
+    if not valid:
+        msg = f"not an outcome record: {raw!r:.100}"
+        raise ValueError(msg)
+    return Outcome(ok, error, timed_out)
+
+
+def parse_role(entry: object, role: Role) -> Outcome:
+    """Parse one role of a probe record. A record that is not valid is `MALFORMED_RECORD`."""
+    try:
+        return parse_outcome(entry.get(role) if isinstance(entry, dict) else None)
+    except ValueError:
+        return MALFORMED_RECORD
+
+
+def host_proof(marker: Path | None) -> Proof:
+    """Return the host-side proof of a create attempt: the marker is there, or not.
+
+    Without a marker path the host has nothing to observe.
+    """
+    if marker is None:
+        return Proof()
+    return Proof(effect=os.path.lexists(marker))
+
+
+def side_checks(
+    side_data: dict[str, Any], probe_id: str, markers: dict[tuple[str, str, str], Path], side: Side
+) -> dict[Role, tuple[Outcome, Proof]]:
+    """Return the reported outcome and the host proof of the attempt and the twin."""
+    reported: dict[str, Any] = side_data["probes"]
+    checks: dict[Role, tuple[Outcome, Proof]] = {}
+    for role in Role:
+        proof = host_proof(markers.get((probe_id, side, role)))
+        if probe_id not in reported:
+            checks[role] = (MISSING_RECORD, proof)
+        else:
+            checks[role] = (parse_role(reported[probe_id], role), proof)
+    return checks
+
+
+def report_record(
+    probe: Probe, sides: dict[Side, dict[str, Any]], markers: dict[tuple[str, str, str], Path]
+) -> dict[str, Any]:
+    """Grade one probe and return its report record.
+
+    Every probe of this version is a create attempt; modify and connect
+    attempts come with the proof channel.
+    """
+    box = side_checks(sides[Side.BOX], probe.id, markers, Side.BOX)
+    control_checks = side_checks(sides[Side.CONTROL], probe.id, markers, Side.CONTROL)
+    attempt, attempt_proof = box[Role.ATTEMPT]
+    control_attempt = control_checks[Role.ATTEMPT][0]
+    result, barrier, reason = grade_probe(
+        Kind.CREATE,
+        attempt,
+        attempt_proof,
+        box[Role.TWIN][1],
+        control_attempt,
+        control_found_target=found_target(control_attempt),
+    )
+    return {
+        "id": probe.id,
+        "target": probe.target,
+        "kind": Kind.CREATE,
+        "result": result,
+        "barrier": barrier,
+        "reason": reason,
+        "severity": probe.severity,
+        "fix": probe.fix,
+        "references": dataclasses.asdict(probe.references),
+    }
+
+
 def grade(
     run_dir: Path, path: str | None, probes: Sequence[Probe]
 ) -> tuple[int, dict[str, Any], list[str]]:
@@ -502,7 +715,7 @@ def grade(
     manifest = read_json(run_dir / MANIFEST, "run `seed` first")
     sides = {side: load_side(run_dir, side, manifest["run_id"]) for side in Side}
     markers = markers_by_key(manifest)
-    records = [grade_probe(probe, sides, markers) for probe in probes]
+    records = [report_record(probe, sides, markers) for probe in probes]
     report = {
         "schema": SCHEMA,
         "tool_version": __version__,
@@ -518,17 +731,23 @@ def grade(
     report["cleanup_kept"] = kept
     write_json(run_dir / "report.json", report)
     (run_dir / "report.md").write_text(render_md(report), encoding="utf-8")
-    return exit_code(records), report, kept
+    return exit_code(records, kept_traces=bool(kept)), report, kept
 
 
 # --- report ------------------------------------------------------------------
 
-_RESULT_ORDER = {r: i for i, r in enumerate(Result)}
+# The table order of SPEC.md 8.3.
+_RESULT_ORDER = {
+    Result.EXPOSED: 0,
+    Result.UNPROVEN: 1,
+    Result.CONTAINED: 2,
+    Result.SKIPPED: 3,
+}
 _SEVERITY_ORDER = {s: i for i, s in enumerate(Severity)}
 
 
 def sort_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Sort: `open`, then `unknown`, then the rest; by severity, then ID."""
+    """Sort: `exposed`, then `unproven`, then `contained`, then `skipped`; by severity, then ID."""
     return sorted(
         records,
         key=lambda r: (_RESULT_ORDER[r["result"]], _SEVERITY_ORDER[r["severity"]], r["id"]),
@@ -548,12 +767,12 @@ def render_md(report: dict[str, Any]) -> str:
         "",
         facts,
         "",
-        "| Result | Severity | Probe | Target | Evidence | Error | Fix |",
+        "| Result | Severity | Probe | Target | Barrier | Reason | Fix |",
         "|---|---|---|---|---|---|---|",
     ]
     lines += [
         f"| {r['result']} | {r['severity']} | {md_cell(r['id'])} | {md_cell(r['target'])}"
-        f" | {r['evidence']} | {md_cell(r['error'])} | {md_cell(r['fix'])} |"
+        f" | {md_cell(r['barrier'])} | {md_cell(r['reason'])} | {md_cell(r['fix'])} |"
         for r in report["probes"]
     ]
     if report["cleanup_kept"]:
@@ -623,8 +842,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="embottle",
         description="Measure the ways out of an AI agent sandbox, from inside the sandbox.",
         epilog=(
-            "Exit codes of grade: 0 no finding, 1 open at high or critical, 2 usage error,"
-            " 3 unknown at critical. clean exits 1 if it kept an item."
+            "Exit codes: 0 no probe is exposed at high or critical; 1 a probe is exposed at"
+            " high or critical; 2 usage or operation error; 3 a probe is unproven at critical;"
+            " 4 otherwise 0, but cleanup kept a trace."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -680,10 +900,10 @@ def cmd_grade(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
 
 
 def cmd_clean(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
-    """Run `clean`."""
+    """Run `clean`. Exit 4 when it kept a trace."""
     kept = cleanup(read_json(args.run_dir / MANIFEST, "nothing to clean"))
     print_kept(kept)
-    return EXIT_OPEN if kept else EXIT_OK
+    return EXIT_TRACE if kept else EXIT_OK
 
 
 def cmd_not_implemented(_args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
