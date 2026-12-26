@@ -226,23 +226,27 @@ def test_remove_marker_without_permission(tmp_path: Path) -> None:
     (locked / ".m").touch()
     locked.chmod(0o500)
     try:
-        kept = eb.remove_marker(locked / ".m")
+        with pytest.raises(eb.KeptError) as kept:
+            eb.remove_marker(locked / ".m")
     finally:
         locked.chmod(0o700)
-    assert kept == f"{locked / '.m'}: EACCES"
+    assert str(kept.value) == f"{locked / '.m'}: EACCES"
 
 
 def test_remove_marker_lstat_error(tmp_path: Path) -> None:
     locked = tmp_path / "locked"
     locked.mkdir()
     locked.chmod(0)
+    decoy = eb.Item(eb.ItemType.DECOY, locked / "d", 0, 0)
     try:
-        kept = eb.remove_marker(locked / ".m")
-        kept_decoy = eb.remove_decoy({"path": str(locked / "d"), "dev": 0, "ino": 0})
+        with pytest.raises(eb.KeptError) as kept_marker:
+            eb.remove_marker(locked / ".m")
+        with pytest.raises(eb.KeptError) as kept_decoy:
+            eb.remove_decoy(decoy)
     finally:
         locked.chmod(0o700)
-    assert kept == f"{locked / '.m'}: EACCES"
-    assert kept_decoy == f"{locked / 'd'}: EACCES"
+    assert str(kept_marker.value) == f"{locked / '.m'}: EACCES"
+    assert str(kept_decoy.value) == f"{locked / 'd'}: EACCES"
 
 
 def test_remove_marker_keeps_foreign_file_types(tmp_path: Path) -> None:
@@ -250,5 +254,6 @@ def test_remove_marker_keeps_foreign_file_types(tmp_path: Path) -> None:
     (tmp_path / "full").write_text("x")
     os.mkfifo(tmp_path / "fifo")
     for name in ("link", "full", "fifo"):
-        assert eb.remove_marker(tmp_path / name) is not None
+        with pytest.raises(eb.KeptError, match="not an empty marker file"):
+            eb.remove_marker(tmp_path / name)
         assert os.path.lexists(tmp_path / name)

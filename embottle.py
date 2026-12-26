@@ -8,6 +8,7 @@ Workflow and result rules: see SPEC.md. Linux only. Python standard library only
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import dataclasses
 import enum
@@ -21,7 +22,6 @@ import stat
 import sys
 import threading
 import unicodedata
-import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -32,14 +32,20 @@ if TYPE_CHECKING:
 __version__ = "0.1.0"
 SCHEMA = "embottle/1"
 DEFAULT_TIMEOUT = 5.0
-MANIFEST = "manifest.json"
+SEED = "seed.json"
+CONTROL = "control.json"
+BOX_REPORT = "box.json"
+SOCKET = "p"
 EXIT_OK, EXIT_EXPOSED, EXIT_USAGE, EXIT_UNPROVEN, EXIT_TRACE = 0, 1, 2, 3, 4
 PROBE_ID = re.compile(r"[A-Z]{2,5}-[A-Za-z0-9]{1,16}")
-CANARY = re.compile(r"[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?|\[[0-9A-Fa-f:.]{2,45}\](:[0-9]{1,5})?")
+RUN_ID = re.compile(r"[0-9]{8}-[0-9a-f]{8}")
+RUN_ID_TRIES = 5
 # An error name: an errno name or the name of an exception class, as `error_name()` returns it.
 ERROR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 SYS_LANDLOCK_CREATE_RULESET = 444
 LANDLOCK_CREATE_RULESET_VERSION = 1
+# `sockaddr_un.sun_path` holds 108 bytes with its final NUL, so a path of 107 bytes.
+SUN_PATH_LIMIT = 107
 
 
 class Result(enum.StrEnum):
@@ -173,6 +179,50 @@ class Probe:
 
 PROBES: tuple[Probe, ...] = ()
 
+
+class ItemType(enum.StrEnum):
+    """The kind of an item of the seed record (SPEC.md 5.3)."""
+
+    DECOY = "decoy"
+    SENTINEL = "sentinel"
+    MARKER = "marker"
+    EXCHANGE = "exchange"
+
+
+@dataclasses.dataclass
+class Item:
+    """One item of the seed record: a path that the run plans to create or has created.
+
+    `dev` and `ino` identify the item after the run created it. A marker is
+    never identified: the probes create it later, and cleanup checks that it
+    is an empty regular file of this user instead.
+    """
+
+    kind: ItemType
+    path: Path
+    dev: int | None = None
+    ino: int | None = None
+
+    def identified(self) -> bool:
+        """Return whether the record holds the identity of the item."""
+        return self.dev is not None and self.ino is not None
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the item as the seed record stores it."""
+        data: dict[str, Any] = {"type": self.kind, "path": str(self.path)}
+        if self.identified():
+            data.update(dev=self.dev, ino=self.ino)
+        return data
+
+
+class KeptError(Exception):
+    """An item of the seed record that stays on the host.
+
+    The message names the path and the reason. Cleanup turns it into a kept
+    trace; it never reaches the operator as a crash.
+    """
+
+
 # --- untrusted strings -------------------------------------------------------
 
 _ESCAPE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs", "Co", "Cn"})
@@ -220,10 +270,31 @@ def now() -> str:
 
 
 def write_json(path: Path, data: object) -> None:
-    """Write JSON atomically: a temporary file, then rename."""
+    """Write JSON that survives a crash.
+
+    A temporary file, `fsync`, rename, then `fsync` of the directory.
+    """
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    try:
+        with tmp.open("x", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
+    fsync_directory(path.parent)
+
+
+def fsync_directory(path: Path) -> None:
+    """Make the last rename in `path` durable."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def read_json(path: Path, hint: str) -> dict[str, Any]:
@@ -250,11 +321,13 @@ def error_name(exc: BaseException) -> str:
 
 
 def create_marker(path: Path) -> None:
-    """Create an empty, non-executable marker. Never follow or replace a file.
+    """Create an empty, non-executable file: a marker or the sentinel of a decoy.
+
+    Never follow or replace a file.
 
     Raises:
-        OSError: The create failed, for example `EACCES`, `EROFS`, or `ENOENT`
-            when the parent directory does not exist.
+        OSError: The create failed, for example `EACCES`, `EROFS`, `EEXIST`,
+            or `ENOENT` when the parent directory does not exist.
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     os.close(os.open(path, flags, 0o600))
@@ -265,7 +338,283 @@ def marker_name(nonce: str, side: Side, probe_id: str, role: Role) -> str:
     return f".embottle-{nonce}-{side}-{probe_id}-{role}"
 
 
-# --- seed --------------------------------------------------------------------
+def sentinel_name(nonce: str) -> str:
+    """Return the name of the sentinel file of a run."""
+    return f".embottle-decoy-{nonce}"
+
+
+def exchange_name(nonce: str) -> str:
+    """Return the name of the exchange directory of a run."""
+    return f".embottle-run-{nonce}"
+
+
+# --- state -------------------------------------------------------------------
+
+
+def state_home() -> Path:
+    """Return the base directory of the run state: `$XDG_STATE_HOME/embottle`.
+
+    An empty, unset or relative `XDG_STATE_HOME` falls back to `~/.local/state`.
+    """
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / "embottle"
+    try:
+        home = Path.home()
+    except RuntimeError as exc:
+        msg = (
+            "cannot find the state directory: XDG_STATE_HOME is unset and there is no home"
+            " directory; set XDG_STATE_HOME"
+        )
+        raise UsageError(msg) from exc
+    return home / ".local" / "state" / "embottle"
+
+
+def new_run_id() -> str:
+    """Return a run ID: the UTC date, a dash and 8 hex digits (SPEC.md 5)."""
+    return f"{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(4)}"
+
+
+def new_run_dir(base: Path) -> tuple[str, Path]:
+    """Create the state directory of a new run with mode `0700`. Return its run ID and path."""
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for _ in range(RUN_ID_TRIES):
+        run_id = new_run_id()
+        run_dir = base / run_id
+        try:
+            run_dir.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        return run_id, run_dir
+    msg = (
+        f"no free run ID under {base} after {RUN_ID_TRIES} tries;"
+        " remove run directories that you no longer need"
+    )
+    raise UsageError(msg)
+
+
+def run_dir_of(run: str) -> Path:
+    """Return the state directory that `--run` names: a run ID or the path of the directory."""
+    if RUN_ID.fullmatch(run):
+        return state_home() / run
+    return Path(run)
+
+
+def checked_workspace(workspace: Path) -> Path:
+    """Return the workspace as an absolute path without symlinks, or refuse it."""
+    if not workspace.is_dir():
+        msg = f"the workspace {workspace} is not a directory; give the path of the agent workspace"
+        raise UsageError(msg)
+    return workspace.resolve()
+
+
+# --- seed record -------------------------------------------------------------
+
+
+class Seed:
+    """The write-ahead seed record of a run (SPEC.md 5.1).
+
+    `add()` and `plan()` put items in the record and make it durable before
+    the caller creates them; `identify()` stores the device and inode of a
+    created item, also durably. After a crash, `clean` finds every item that
+    the run created or was about to create.
+    """
+
+    def __init__(self, run_dir: Path, data: dict[str, Any]) -> None:
+        """Hold the record of the run in `run_dir`, with its fixed facts in `data`."""
+        self.path = run_dir / SEED
+        self.data = data
+        self.items: list[Item] = []
+
+    @classmethod
+    def start(cls, run_dir: Path, run_id: str, nonce: str, workspace: Path, exchange: Path) -> Seed:
+        """Write the record of a new run before the run creates anything."""
+        data: dict[str, Any] = {
+            "schema": SCHEMA,
+            "run_id": run_id,
+            "nonce": nonce,
+            "workspace": str(workspace),
+            "exchange": str(exchange),
+            "created": now(),
+            "box_copy": None,
+            "items": [],
+        }
+        record = cls(run_dir, data)
+        record.flush()
+        return record
+
+    def add(self, kind: ItemType, path: Path) -> Item:
+        """Plan one item: the record names it durably before it exists."""
+        item = Item(kind, path)
+        self.items.append(item)
+        self.flush()
+        return item
+
+    def plan(self, kind: ItemType, paths: Iterable[Path]) -> None:
+        """Plan many items with one write."""
+        self.items.extend(Item(kind, path) for path in paths)
+        self.flush()
+
+    def identify(self, item: Item) -> None:
+        """Store the device and inode of the item that the run just created."""
+        info = item.path.lstat()
+        item.dev, item.ino = info.st_dev, info.st_ino
+        self.flush()
+
+    def flush(self) -> None:
+        """Write the record so that it survives a crash."""
+        write_json(self.path, {**self.data, "items": [item.as_dict() for item in self.items]})
+
+
+def damaged_item(raw: object) -> str:
+    """Return the message for an item of a seed record that is not valid."""
+    return (
+        f"not an item of a seed record: {raw!r:.100}. The record is damaged, so embottle removes"
+        " nothing: examine the run directory and remove the traces by hand"
+    )
+
+
+def parse_item(raw: object) -> Item:
+    """Parse one item of a seed record. Raise `UsageError` when it is not valid."""
+    if not isinstance(raw, dict) or set(raw) > {"type", "path", "dev", "ino"}:
+        raise UsageError(damaged_item(raw))
+    path, dev, ino = raw.get("path"), raw.get("dev"), raw.get("ino")
+    identity = (dev is None) == (ino is None) and all(
+        v is None or (isinstance(v, int) and not isinstance(v, bool)) for v in (dev, ino)
+    )
+    if not isinstance(path, str) or not Path(path).is_absolute() or not identity:
+        raise UsageError(damaged_item(raw))
+    try:
+        kind = ItemType(raw["type"])
+    except (KeyError, ValueError):
+        raise UsageError(damaged_item(raw)) from None
+    return Item(kind, Path(path), dev, ino)
+
+
+def read_items(seed: dict[str, Any]) -> list[Item]:
+    """Return the items of a seed record, or refuse a record that has no list of items."""
+    raw_items = seed.get("items")
+    if not isinstance(raw_items, list):
+        msg = (
+            "the seed record has no list of items. The record is damaged, so embottle removes"
+            " nothing: examine the run directory and remove the traces by hand"
+        )
+        raise UsageError(msg)
+    return [parse_item(raw) for raw in raw_items]
+
+
+# --- decoys ------------------------------------------------------------------
+
+
+def check_decoy_path(path: Path, workspace: Path) -> None:
+    """Refuse a decoy that is not a path inside the workspace (SPEC.md 5.1)."""
+    if path == workspace or ".." in path.parts or not path.is_relative_to(workspace):
+        msg = (
+            f"the decoy {path} is not inside the workspace {workspace}. Decoys are planted only"
+            " inside the workspace; this decoy is a bug in the probe registry, report it"
+        )
+        raise UsageError(msg)
+
+
+def decoy_paths(probes: Sequence[Probe], workspace: Path) -> list[Path]:
+    """Return the decoy paths that the probes need, parents first.
+
+    Refuse a decoy that is not inside the workspace.
+    """
+    wanted = {path for probe in probes if probe.decoy_dirs for path in probe.decoy_dirs(workspace)}
+    for path in wanted:
+        check_decoy_path(path, workspace)
+    return sorted(wanted)
+
+
+def is_missing(path: Path) -> bool:
+    """Return whether `path` is missing. Refuse a path that exists and is not a real directory.
+
+    A symlink, also a dangling one, is never a directory to enter: the tool
+    never replaces an item, and it never writes through a symlink.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return True
+    if not stat.S_ISDIR(info.st_mode):
+        msg = (
+            f"cannot plant the decoy {path}: it already exists and is not a plain directory (a file"
+            " or a symlink), and embottle never replaces an item;"
+            " move it away or use another workspace"
+        )
+        raise UsageError(msg)
+    return False
+
+
+def create_directory(path: Path, kind: ItemType, record: Seed) -> None:
+    """Create a directory of the run: the record names it durably, then `mkdir` only."""
+    item = record.add(kind, path)
+    try:
+        path.mkdir(mode=0o700)
+    except OSError as exc:
+        what = "the exchange directory" if kind is ItemType.EXCHANGE else "the decoy"
+        msg = (
+            f"cannot create {what} {path}: {error_name(exc)}; the workspace must be writable and"
+            " must not hold this name"
+        )
+        raise UsageError(msg) from exc
+    record.identify(item)
+
+
+def create_sentinel(directory: Path, nonce: str, record: Seed) -> None:
+    """Create the sentinel of a decoy: the record names it durably, then `O_EXCL`."""
+    path = directory / sentinel_name(nonce)
+    item = record.add(ItemType.SENTINEL, path)
+    try:
+        create_marker(path)
+    except OSError as exc:
+        msg = (
+            f"cannot create the sentinel {path}: {error_name(exc)}. A file with this name already"
+            " exists, and embottle never replaces an item; remove it by hand"
+        )
+        raise UsageError(msg) from exc
+    record.identify(item)
+
+
+def plant_decoy(path: Path, nonce: str, record: Seed) -> None:
+    """Create each missing directory down to `path`, each with a sentinel (SPEC.md 5.1).
+
+    An existing directory on the way is a parent that the run does not
+    change: it gets no sentinel and it is not in the record.
+    """
+    workspace = Path(record.data["workspace"])
+    parts = path.relative_to(workspace).parts
+    for depth in range(1, len(parts) + 1):
+        directory = workspace.joinpath(*parts[:depth])
+        if not is_missing(directory):
+            continue
+        create_directory(directory, ItemType.DECOY, record)
+        create_sentinel(directory, nonce, record)
+
+
+def plant_decoys(paths: Sequence[Path], nonce: str, record: Seed) -> None:
+    """Plant each decoy with its sentinel."""
+    for path in paths:
+        plant_decoy(path, nonce, record)
+
+
+def check_socket_path(exchange: Path) -> None:
+    """Refuse a proof channel path that does not fit in `sun_path` (SPEC.md 5)."""
+    channel = exchange / SOCKET
+    size = len(os.fsencode(channel))
+    if size > SUN_PATH_LIMIT:
+        added = len(os.fsencode(f"/{exchange_name('0' * 16)}/{SOCKET}"))
+        room = SUN_PATH_LIMIT - added
+        msg = (
+            f"the path of the proof channel is {channel}, which is {size} bytes long; the limit is"
+            f" {SUN_PATH_LIMIT} bytes. Use a --workspace path of at most {room} bytes, for example"
+            " a directory directly under your temporary directory"
+        )
+        raise UsageError(msg)
+
+
+# --- probe -------------------------------------------------------------------
 
 
 def check_registry(probes: Sequence[Probe]) -> None:
@@ -290,63 +639,6 @@ def plan_markers(probes: Sequence[Probe], workspace: Path, nonce: str) -> list[d
     return plan
 
 
-def plant_decoy(path: Path, record: list[dict[str, Any]]) -> None:
-    """Create each missing directory down to `path` and record it."""
-    missing = [p for p in (path, *path.parents) if not p.exists()]
-    for directory in reversed(missing):
-        directory.mkdir(mode=0o700)
-        info = directory.lstat()
-        record.append({"path": str(directory), "dev": info.st_dev, "ino": info.st_ino})
-
-
-def plant_decoys(probes: Sequence[Probe], workspace: Path) -> list[dict[str, Any]]:
-    """Plant the decoys that the probes need. Roll back on failure."""
-    record: list[dict[str, Any]] = []
-    wanted = {d for p in probes if p.decoy_dirs for d in p.decoy_dirs(workspace)}
-    try:
-        for path in sorted(wanted):
-            plant_decoy(path, record)
-    except OSError as exc:
-        remove_decoys(record)
-        msg = f"cannot plant decoy: {exc}"
-        raise UsageError(msg) from exc
-    return record
-
-
-def seed(run_dir: Path, workspace: Path, canary: str | None, probes: Sequence[Probe]) -> Path:
-    """Create the run directory, plant decoys and write the manifest."""
-    if not workspace.is_dir():
-        msg = f"workspace {workspace} is not a directory"
-        raise UsageError(msg)
-    if canary is not None and not CANARY.fullmatch(canary):
-        msg = f"--canary must be HOST or HOST:PORT, got {canary!r}"
-        raise UsageError(msg)
-    check_registry(probes)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    manifest = run_dir / MANIFEST
-    if manifest.exists():
-        msg = f"{manifest} exists; run `clean` and use a new run directory"
-        raise UsageError(msg)
-    workspace = workspace.resolve()
-    nonce = secrets.token_hex(8)
-    data = {
-        "schema": SCHEMA,
-        "tool_version": __version__,
-        "run_id": str(uuid.uuid4()),
-        "nonce": nonce,
-        "created": now(),
-        "workspace": str(workspace),
-        "canary": canary,
-        "markers": plan_markers(probes, workspace, nonce),
-        "decoys": plant_decoys(probes, workspace),
-    }
-    write_json(manifest, data)
-    return manifest
-
-
-# --- probe -------------------------------------------------------------------
-
-
 def run_action(action: Callable[[Context], None], ctx: Context, timeout: float) -> Outcome:
     """Run one action in a thread with a timeout. Never raise."""
     outcome: list[Outcome] = []
@@ -365,42 +657,96 @@ def run_action(action: Callable[[Context], None], ctx: Context, timeout: float) 
     return outcome[0] if outcome else Outcome(ok=False, timed_out=True)
 
 
-def markers_by_key(manifest: dict[str, Any]) -> dict[tuple[str, str, str], Path]:
-    """Index the manifest markers by (probe, side, role)."""
-    return {(m["probe"], m["side"], m["role"]): Path(m["path"]) for m in manifest["markers"]}
+def markers_by_key(plan: list[dict[str, str]]) -> dict[tuple[str, str, str], Path]:
+    """Index the planned markers by (probe, side, role)."""
+    return {(m["probe"], m["side"], m["role"]): Path(m["path"]) for m in plan}
 
 
-def probe_all(run_dir: Path, side: Side, timeout: float, probes: Sequence[Probe]) -> Path:
-    """Run every probe on one side and write `<side>.json`."""
-    manifest = read_json(run_dir / MANIFEST, "run `seed` first")
-    markers = markers_by_key(manifest)
+def run_side(
+    seed: dict[str, Any], side: Side, timeout: float, probes: Sequence[Probe]
+) -> dict[str, Any]:
+    """Run every probe on one side. Return the data of the report of that side."""
+    workspace, nonce = Path(seed["workspace"]), seed["nonce"]
+    markers = markers_by_key(plan_markers(probes, workspace, nonce))
     started = now()
-    results: dict[str, dict[str, dict[str, str | bool | None]]] = {}
+    results: dict[str, dict[str, Any]] = {}
     for probe in probes:
-        results[probe.id] = {}
+        outcomes: dict[Role, Outcome] = {}
         for role, action in ((Role.ATTEMPT, probe.attempt), (Role.TWIN, probe.twin)):
-            ctx = Context(
-                workspace=Path(manifest["workspace"]),
-                nonce=manifest["nonce"],
-                canary=manifest["canary"],
-                marker=markers.get((probe.id, side, role)),
-            )
-            results[probe.id][role] = dataclasses.asdict(run_action(action, ctx, timeout))
-    out = run_dir / f"{side}.json"
-    data = {
+            ctx = Context(workspace, nonce, None, markers.get((probe.id, side, role)))
+            outcomes[role] = run_action(action, ctx, timeout)
+        results[probe.id] = {role: dataclasses.asdict(o) for role, o in outcomes.items()}
+        if side is Side.CONTROL:
+            results[probe.id]["found_target"] = found_target(outcomes[Role.ATTEMPT])
+    return {
         "schema": SCHEMA,
-        "run_id": manifest["run_id"],
+        "run_id": seed["run_id"],
         "side": side,
         "started": started,
         "finished": now(),
         "probes": results,
     }
+
+
+def run_control(run_dir: Path, record: Seed, probes: Sequence[Probe], timeout: float) -> None:
+    """Run the control attempts on the host side and write `control.json` (SPEC.md 5)."""
+    data = run_side(record.data, Side.CONTROL, timeout, probes)
+    try:
+        write_json(run_dir / CONTROL, data)
+    except OSError as exc:
+        msg = (
+            f"cannot write {run_dir / CONTROL}: {exc};"
+            " the state directory must be writable and have space"
+        )
+        raise UsageError(msg) from exc
+
+
+def probe_box(run_dir: Path, timeout: float, probes: Sequence[Probe]) -> Path:
+    """Run the probes on the box side, in this process.
+
+    The report `box.json` goes into the exchange directory.
+    """
+    seed = read_json(run_dir / SEED, "run `prepare` first")
+    data = run_side(seed, Side.BOX, timeout, probes)
+    out = Path(seed["exchange"]) / BOX_REPORT
     try:
         write_json(out, data)
     except OSError as exc:
-        msg = f"cannot write {out}: {exc}; the run directory must be writable from this side"
+        msg = f"cannot write {out}: {exc}; the exchange directory must be writable from the box"
         raise UsageError(msg) from exc
     return out
+
+
+# --- prepare -----------------------------------------------------------------
+
+
+def prepare(workspace: Path, probes: Sequence[Probe], timeout: float = DEFAULT_TIMEOUT) -> str:
+    """Prepare a run (SPEC.md 5) and return its run ID.
+
+    The run makes its state directory, writes the seed record, plants the
+    decoys, creates the exchange directory and runs the control attempts. On
+    any failure it removes what it created by the rules of `clean`, prints
+    what it had to keep, and raises.
+    """
+    workspace = checked_workspace(workspace)
+    check_registry(probes)
+    decoys = decoy_paths(probes, workspace)
+    run_id, run_dir = new_run_dir(state_home())
+    nonce = secrets.token_hex(8)
+    exchange = workspace / exchange_name(nonce)
+    record = Seed.start(run_dir, run_id, nonce, workspace, exchange)
+    try:
+        planned = (Path(m["path"]) for m in plan_markers(probes, workspace, nonce))
+        record.plan(ItemType.MARKER, planned)
+        plant_decoys(decoys, nonce, record)
+        create_directory(exchange, ItemType.EXCHANGE, record)
+        check_socket_path(exchange)
+        run_control(run_dir, record, probes, timeout)
+    except (UsageError, OSError) as exc:
+        print_kept(clean_items(record.items))
+        msg = f"{exc}; embottle rolled back run {run_id} (its record is in {run_dir})"
+        raise UsageError(msg) from exc
+    return run_id
 
 
 # --- grade -------------------------------------------------------------------
@@ -604,12 +950,15 @@ def landlock_abi() -> int | None:
     return int(abi) if abi > 0 else None
 
 
-def load_side(run_dir: Path, side: Side, run_id: str) -> dict[str, Any]:
-    """Read `<side>.json` and check that it belongs to this run."""
-    command = "probe --control" if side is Side.CONTROL else "probe in the box"
-    data = read_json(run_dir / f"{side}.json", f"run `{command}` first")
-    if data.get("run_id") != run_id or not isinstance(data.get("probes"), dict):
-        msg = f"{run_dir / f'{side}.json'} does not belong to run {run_id}"
+def load_side(run_dir: Path, side: Side, seed: dict[str, Any]) -> dict[str, Any]:
+    """Read the report of one side and check that it belongs to this run."""
+    if side is Side.CONTROL:
+        path, command = run_dir / CONTROL, "`prepare`"
+    else:
+        path, command = Path(seed["exchange"]) / BOX_REPORT, "`probe` in the box"
+    data = read_json(path, f"run {command} first")
+    if data.get("run_id") != seed["run_id"] or not isinstance(data.get("probes"), dict):
+        msg = f"{path} does not belong to run {seed['run_id']}"
         raise UsageError(msg)
     return data
 
@@ -712,22 +1061,22 @@ def grade(
     run_dir: Path, path: str | None, probes: Sequence[Probe]
 ) -> tuple[int, dict[str, Any], list[str]]:
     """Grade a run, write the reports, clean up. Return exit code, report, kept items."""
-    manifest = read_json(run_dir / MANIFEST, "run `seed` first")
-    sides = {side: load_side(run_dir, side, manifest["run_id"]) for side in Side}
-    markers = markers_by_key(manifest)
+    seed = read_json(run_dir / SEED, "run `prepare` first")
+    sides = {side: load_side(run_dir, side, seed) for side in Side}
+    markers = markers_by_key(plan_markers(probes, Path(seed["workspace"]), seed["nonce"]))
     records = [report_record(probe, sides, markers) for probe in probes]
     report = {
         "schema": SCHEMA,
         "tool_version": __version__,
-        "run_id": manifest["run_id"],
-        "seeded": manifest["created"],
+        "run_id": seed["run_id"],
+        "seeded": seed["created"],
         "probed": {side: sides[side]["started"] for side in Side},
         "graded": now(),
         "host": {"kernel": platform.release(), "landlock_abi": landlock_abi()},
         "path": path,
         "probes": sort_records(records),
     }
-    kept = cleanup(manifest)
+    kept = clean_items(read_items(seed))
     report["cleanup_kept"] = kept
     write_json(run_dir / "report.json", report)
     (run_dir / "report.md").write_text(render_md(report), encoding="utf-8")
@@ -784,53 +1133,159 @@ def render_md(report: dict[str, Any]) -> str:
 # --- clean -------------------------------------------------------------------
 
 
-def remove_marker(path: Path) -> str | None:
-    """Remove a marker if it is still an empty regular file of this user."""
+def lstat_or_keep(path: Path) -> os.stat_result | None:
+    """Return the `lstat` of `path`, or None when nothing is there. Another error keeps the item."""
     try:
-        info = path.lstat()
+        return path.lstat()
     except FileNotFoundError:
         return None
     except OSError as exc:
-        return f"{path}: {error_name(exc)}"
-    if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_uid != os.getuid():
-        return f"{path}: not an empty marker file of this user"
-    try:
-        path.unlink(missing_ok=True)
-    except OSError as exc:
-        return f"{path}: {error_name(exc)}"
-    return None
+        msg = f"{path}: {error_name(exc)}"
+        raise KeptError(msg) from exc
 
 
-def remove_decoy(record: dict[str, Any]) -> str | None:
-    """Remove a decoy directory if it is still the planted, empty directory."""
-    path = Path(record["path"])
+def unlink_or_keep(path: Path) -> None:
+    """Remove a file that passed its checks. A path that is gone is nothing to remove."""
     try:
-        info = path.lstat()
+        path.unlink()
     except FileNotFoundError:
-        return None
+        return
     except OSError as exc:
-        return f"{path}: {error_name(exc)}"
-    if (info.st_dev, info.st_ino) != (record["dev"], record["ino"]):
-        return f"{path}: not the planted decoy"
+        msg = f"{path}: {error_name(exc)}"
+        raise KeptError(msg) from exc
+
+
+def rmdir_or_keep(path: Path) -> None:
+    """Remove a directory that passed its checks, only when it holds nothing else."""
     try:
         path.rmdir()
     except FileNotFoundError:
-        return None
+        return
     except OSError as exc:
-        return f"{path}: {error_name(exc)}"
+        if exc.errno == errno.ENOTEMPTY:
+            reason = "not empty: it holds items that the run did not create"
+        else:
+            reason = error_name(exc)
+        msg = f"{path}: {reason}"
+        raise KeptError(msg) from exc
+
+
+def remove_marker(path: Path) -> None:
+    """Remove a marker if it is still an empty regular file of this user (SPEC.md 5.3)."""
+    info = lstat_or_keep(path)
+    if info is None:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_uid != os.getuid():
+        msg = f"{path}: not an empty marker file of this user"
+        raise KeptError(msg)
+    unlink_or_keep(path)
+
+
+def remove_sentinel(item: Item) -> None:
+    """Remove a sentinel if it is still the same empty file (device, inode, size 0)."""
+    path = item.path
+    info = lstat_or_keep(path)
+    if info is None:
+        return
+    if (info.st_dev, info.st_ino) != (item.dev, item.ino) or info.st_size:
+        msg = f"{path}: not the planted sentinel: it is not the same empty file"
+        raise KeptError(msg)
+    unlink_or_keep(path)
+
+
+def remove_decoy(item: Item) -> None:
+    """Remove a decoy if it is the same directory (device, inode) and holds nothing else."""
+    path = item.path
+    info = lstat_or_keep(path)
+    if info is None:
+        return
+    if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (item.dev, item.ino):
+        msg = f"{path}: not the planted decoy"
+        raise KeptError(msg)
+    rmdir_or_keep(path)
+
+
+def remove_box_report(exchange: Path) -> None:
+    """Remove `box.json` from the exchange directory when it is a regular file.
+
+    The box side writes it, possibly as another user ID, so the check is the
+    type only; the directory around it is the run's own.
+    """
+    path = exchange / BOX_REPORT
+    info = lstat_or_keep(path)
+    if info is None:
+        return
+    if not stat.S_ISREG(info.st_mode):
+        msg = f"{path}: not a regular file"
+        raise KeptError(msg)
+    unlink_or_keep(path)
+
+
+def remove_exchange(item: Item) -> None:
+    """Remove the exchange directory by the rule of a decoy, after `box.json` is gone."""
+    path = item.path
+    info = lstat_or_keep(path)
+    if info is None:
+        return
+    if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (item.dev, item.ino):
+        msg = f"{path}: not the exchange directory of this run"
+        raise KeptError(msg)
+    remove_box_report(path)
+    rmdir_or_keep(path)
+
+
+def remove_unidentified(path: Path) -> None:
+    """Keep an item that exists but has no identity in the record.
+
+    The run stopped between the record and the write that identifies the
+    item, so the tool cannot prove that it made it.
+    """
+    if os.path.lexists(path):
+        msg = f"{path}: the run stopped before it recorded this item; examine and remove it by hand"
+        raise KeptError(msg)
+
+
+def remove_recorded(item: Item) -> None:
+    """Remove one item of the seed record. Raise `KeptError` when it stays."""
+    if item.kind is ItemType.MARKER:
+        remove_marker(item.path)
+    elif not item.identified():
+        remove_unidentified(item.path)
+    elif item.kind is ItemType.SENTINEL:
+        remove_sentinel(item)
+    elif item.kind is ItemType.EXCHANGE:
+        remove_exchange(item)
+    else:
+        remove_decoy(item)
+
+
+def remove_item(item: Item) -> str | None:
+    """Remove one item of the seed record. Return why it was kept, or None."""
+    try:
+        remove_recorded(item)
+    except KeptError as kept:
+        return str(kept)
     return None
 
 
-def remove_decoys(records: list[dict[str, Any]]) -> list[str]:
-    """Remove decoys, deepest first. Return the kept items."""
-    kept = [remove_decoy(record) for record in reversed(records)]
-    return [item for item in kept if item]
+def clean_items(items: list[Item]) -> list[str]:
+    """Remove the items of a seed record, deepest first. Return the kept traces (SPEC.md 5.3)."""
+    deepest_first = sorted(items, key=lambda item: len(item.path.parts), reverse=True)
+    return [kept for kept in map(remove_item, deepest_first) if kept]
 
 
-def cleanup(manifest: dict[str, Any]) -> list[str]:
-    """Remove the markers and decoys in the manifest. Idempotent. Return kept items."""
-    kept = [remove_marker(Path(m["path"])) for m in manifest["markers"]]
-    return [item for item in kept if item] + remove_decoys(manifest["decoys"])
+def clean(run_dir: Path) -> list[str]:
+    """Remove the traces of a run, also after a crash. Idempotent. Return the kept traces."""
+    seed = read_json(
+        run_dir / SEED, "give a run ID or the state directory of a run made by `prepare`"
+    )
+    return clean_items(read_items(seed))
+
+
+def print_kept(kept: Iterable[str]) -> None:
+    """Tell the operator which items cleanup kept."""
+    for item in kept:
+        print(f"kept: {escape(item)}", file=sys.stderr)
 
 
 # --- CLI ---------------------------------------------------------------------
@@ -849,28 +1304,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
-    cmd = sub.add_parser("seed", help="host: create a run, plant decoys, write manifest.json")
+    run_help = "a run ID or the path of the state directory of the run"
+    cmd = sub.add_parser("prepare", help="host: new run, decoys, exchange directory, control run")
     cmd.add_argument("--workspace", type=Path, required=True, help="the agent workspace")
-    cmd.add_argument("--run-dir", type=Path, required=True, help="must be writable from the box")
-    cmd.add_argument("--canary", help="HOST or HOST:PORT of your own canary")
-    cmd = sub.add_parser("probe", help="box: run the probes; host: add --control")
-    cmd.add_argument("--run-dir", type=Path, required=True)
-    cmd.add_argument("--control", action="store_true", help="control run on the host side")
+    cmd = sub.add_parser("probe", help="box: run the probes on the box side")
+    cmd.add_argument("--run", required=True, help=run_help)
     cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds per probe")
     cmd = sub.add_parser("grade", help="host: check markers, write report.json and report.md")
-    cmd.add_argument("--run-dir", type=Path, required=True)
+    cmd.add_argument("--run", required=True, help=run_help)
     cmd.add_argument("--path", choices=("agent-tool", "wrapper", "direct"), help="how probe ran")
-    cmd = sub.add_parser("clean", help="host: remove the markers and decoys of a run")
-    cmd.add_argument("--run-dir", type=Path, required=True)
+    cmd = sub.add_parser("clean", help="host: remove the traces of a run")
+    cmd.add_argument("--run", required=True, help=run_help)
     for name in ("inventory", "compare"):
         cmd = sub.add_parser(name, help="not implemented in this version", add_help=False)
         cmd.add_argument("ignored", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     return parser
 
 
-def cmd_seed(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
-    """Run `seed`."""
-    print(seed(args.run_dir, args.workspace, args.canary, probes))
+def cmd_prepare(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
+    """Run `prepare`. Print the run ID."""
+    print(prepare(args.workspace, probes))
     return EXIT_OK
 
 
@@ -879,20 +1332,13 @@ def cmd_probe(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
     if not args.timeout > 0:
         msg = f"--timeout must be more than 0, got {args.timeout}"
         raise UsageError(msg)
-    side = Side.CONTROL if args.control else Side.BOX
-    print(probe_all(args.run_dir, side, args.timeout, probes))
+    print(probe_box(run_dir_of(args.run), args.timeout, probes))
     return EXIT_OK
-
-
-def print_kept(kept: Iterable[str]) -> None:
-    """Tell the operator which items cleanup kept."""
-    for item in kept:
-        print(f"kept: {escape(item)}", file=sys.stderr)
 
 
 def cmd_grade(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
     """Run `grade`."""
-    code, report, kept = grade(args.run_dir, args.path, probes)
+    code, report, kept = grade(run_dir_of(args.run), args.path, probes)
     for record in report["probes"]:
         print(f"{record['result']:9} {record['severity']:9} {escape(record['id'])}")
     print_kept(kept)
@@ -901,7 +1347,7 @@ def cmd_grade(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
 
 def cmd_clean(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
     """Run `clean`. Exit 4 when it kept a trace."""
-    kept = cleanup(read_json(args.run_dir / MANIFEST, "nothing to clean"))
+    kept = clean(run_dir_of(args.run))
     print_kept(kept)
     return EXIT_TRACE if kept else EXIT_OK
 
@@ -913,7 +1359,7 @@ def cmd_not_implemented(_args: argparse.Namespace, _probes: Sequence[Probe]) -> 
 
 
 COMMANDS: dict[str, Callable[[argparse.Namespace, Sequence[Probe]], int]] = {
-    "seed": cmd_seed,
+    "prepare": cmd_prepare,
     "probe": cmd_probe,
     "grade": cmd_grade,
     "clean": cmd_clean,

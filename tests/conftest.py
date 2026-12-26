@@ -3,9 +3,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
+import os
+import secrets
+import stat
+import tempfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -13,12 +20,11 @@ import pytest
 import embottle as eb
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-    from pathlib import Path
+    from collections.abc import Iterator, Sequence
 
 
 def marker_action(ctx: eb.Context) -> None:
-    """Create the marker that the manifest names for this probe, side and role."""
+    """Create the marker that the seed record names for this probe, side and role."""
     assert ctx.marker is not None
     eb.create_marker(ctx.marker)
 
@@ -36,6 +42,11 @@ def marker_probe(probe_id: str = "TST-M", severity: eb.Severity = eb.Severity.CR
         attempt_dir=lambda w: w / "target",
         twin_dir=lambda w: w / "plain",
     )
+
+
+def with_decoys(probe: eb.Probe, *dirs: str) -> eb.Probe:
+    """Return the probe with decoys planted at `W/<dir>` for each `dir`."""
+    return eb.Probe(**{**probe.__dict__, "decoy_dirs": lambda w: tuple(w / d for d in dirs)})
 
 
 @dataclasses.dataclass
@@ -70,50 +81,123 @@ class Scripted:
         )
 
 
+Entry = tuple[int, int, int, int, int]
+
+
+def describe(path: Path) -> Entry:
+    """Return (mode, device, inode, size, type) of `path`, without following a symlink."""
+    info = path.lstat()
+    return (
+        stat.S_IMODE(info.st_mode),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        stat.S_IFMT(info.st_mode),
+    )
+
+
+def snapshot(root: Path) -> dict[str, Entry]:
+    """Return `describe()` of every entry under `root`, by relative path; `.` is the root."""
+    entries = {".": describe(root)}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in (*dirnames, *filenames):
+            path = Path(dirpath) / name
+            entries[str(path.relative_to(root))] = describe(path)
+    return entries
+
+
 @dataclasses.dataclass
 class Run:
-    """One run directory and workspace for a set of probes."""
+    """One workspace, its probes, and the `--run` value of the run that `prepare` made."""
 
     workspace: Path
-    run_dir: Path
     probes: Sequence[eb.Probe]
+    run: str = ""
+
+    def __post_init__(self) -> None:
+        self.run = str(eb.state_home() / "no-run")
+
+    @property
+    def run_dir(self) -> Path:
+        """The state directory of the run."""
+        return eb.run_dir_of(self.run)
 
     def cli(self, *args: str) -> int:
-        return eb.main([args[0], "--run-dir", str(self.run_dir), *args[1:]], self.probes)
+        """Run a command on this run."""
+        return eb.main([args[0], "--run", self.run, *args[1:]], self.probes)
 
-    def seed(self, *extra: str) -> int:
-        return eb.main(
-            ["seed", "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), *extra],
-            self.probes,
-        )
+    def prepare(self, *extra: str) -> int:
+        """Run `prepare` and remember the run that it made."""
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                return eb.main(["prepare", "--workspace", str(self.workspace), *extra], self.probes)
+        finally:
+            self.adopt()
 
-    def manifest(self) -> dict[str, Any]:
-        data: dict[str, Any] = json.loads((self.run_dir / eb.MANIFEST).read_text())
+    def adopt(self) -> None:
+        """Point `run` at the one run directory under the state home, when there is one."""
+        try:
+            base = eb.state_home()
+        except eb.UsageError:
+            return
+        runs = sorted(base.iterdir()) if base.is_dir() else []
+        if len(runs) == 1:
+            self.run = runs[0].name
+
+    def record(self) -> dict[str, Any]:
+        """The seed record of the run."""
+        data: dict[str, Any] = json.loads((self.run_dir / eb.SEED).read_text())
+        return data
+
+    def control(self) -> dict[str, Any]:
+        """The control report of the run."""
+        data: dict[str, Any] = json.loads((self.run_dir / eb.CONTROL).read_text())
         return data
 
     def report(self) -> dict[str, Any]:
+        """The JSON report of the run."""
         data: dict[str, Any] = json.loads((self.run_dir / "report.json").read_text())
         return data
 
     def result(self, probe_id: str) -> dict[str, Any]:
+        """The report record of one probe."""
         record: dict[str, Any] = next(r for r in self.report()["probes"] if r["id"] == probe_id)
         return record
-
-    def snapshot(self) -> set[str]:
-        return {str(p) for p in self.workspace.rglob("*")}
 
 
 MakeRun = Callable[..., Run]
 
 
+@pytest.fixture(scope="session")
+def short_tmp() -> Iterator[Path]:
+    """A temporary directory with a short path, for the workspaces of the tests.
+
+    The proof channel socket path must fit in 107 bytes, and the pytest
+    temporary directory is often too long for that once a run adds its 33
+    bytes. The first base that leaves room wins.
+    """
+    roots = [Path(tempfile.gettempdir()), Path("/tmp")]  # noqa: S108 - the shortest base Linux has
+    room = 70  # the directories that a test adds under the base, and the 33 bytes of the run
+    root = next(
+        (r for r in roots if r.is_dir() and len(os.fsencode(r)) + room <= eb.SUN_PATH_LIMIT), None
+    )
+    if root is None:
+        pytest.skip("no temporary directory has a path short enough for a Unix socket")
+    with tempfile.TemporaryDirectory(prefix="embottle-", dir=root) as name:
+        yield Path(name)
+
+
 @pytest.fixture
-def make_run(tmp_path: Path) -> MakeRun:
-    """Return a factory for a `Run` with `W/target` and `W/plain` directories."""
+def make_run(short_tmp: Path, monkeypatch: pytest.MonkeyPatch) -> MakeRun:
+    """Return a factory for a `Run` with `W/target` and `W/plain` and its own state home."""
 
     def factory(*probes: eb.Probe) -> Run:
-        workspace = tmp_path / "ws"
+        base = short_tmp / secrets.token_hex(4)
+        base.mkdir()
+        monkeypatch.setenv("XDG_STATE_HOME", str(base / "state"))
+        workspace = base / "ws"
         (workspace / "target").mkdir(parents=True)
         (workspace / "plain").mkdir()
-        return Run(workspace, tmp_path / "run", probes)
+        return Run(workspace, probes)
 
     return factory

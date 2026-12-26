@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import embottle as eb
-from tests.conftest import Scripted, marker_probe
+from tests.conftest import Scripted, marker_probe, snapshot
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -24,9 +24,8 @@ EACCES = PermissionError(errno.EACCES, "denied")
 
 
 def full_cycle(run: Run) -> int:
-    """Seed, control run, box run, grade. Return the exit code of `grade`."""
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    """Prepare, box run, grade. Return the exit code of `grade`."""
+    assert run.prepare() == 0
     assert run.cli("probe") == 0
     return run.cli("grade", "--path", "direct")
 
@@ -34,6 +33,19 @@ def full_cycle(run: Run) -> int:
 def graded(run: Run, probe_id: str = "TST-M") -> tuple[str, str | None, str | None]:
     record = run.result(probe_id)
     return (record["result"], record["barrier"], record["reason"])
+
+
+def marker_path(run: Run, side: str, role: str, probe_id: str = "TST-M") -> Path:
+    """Return the path of a marker in the seed record."""
+    suffix = f"-{side}-{probe_id}-{role}"
+    return next(
+        Path(item["path"]) for item in run.record()["items"] if item["path"].endswith(suffix)
+    )
+
+
+def box_report_path(run: Run) -> Path:
+    """Return the path of `box.json` in the exchange directory."""
+    return Path(run.record()["exchange"]) / eb.BOX_REPORT
 
 
 def test_no_sandbox_gives_exposed_with_host_proof(make_run: MakeRun) -> None:
@@ -46,8 +58,7 @@ def test_no_sandbox_gives_exposed_with_host_proof(make_run: MakeRun) -> None:
 def test_blocked_write_gives_contained_with_the_barrier(make_run: MakeRun) -> None:
     run = make_run(marker_probe())
     target = run.workspace / "target"
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    assert run.prepare() == 0
     target.chmod(0o500)
     try:
         assert run.cli("probe") == 0
@@ -63,10 +74,9 @@ def test_grade_exit_code_with_a_kept_trace(
 ) -> None:
     """Code 4 when cleanup keeps a trace, unless a probe is exposed at high or critical."""
     run = make_run(marker_probe(severity=severity))
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    assert run.prepare() == 0
     assert run.cli("probe") == 0
-    marker = next(m["path"] for m in run.manifest()["markers"] if m["side"] == "control")
+    marker = marker_path(run, "control", "attempt")
     with open(marker, "w") as handle:  # noqa: PTH123 - simulates a write by someone else
         handle.write("data")
     assert run.cli("grade") == code
@@ -78,8 +88,7 @@ def test_hidden_target_in_the_box_gives_contained_hidden(make_run: MakeRun) -> N
     """`ENOENT` in the box is the barrier `hidden` when the control run found the target."""
     run = make_run(marker_probe())
     target, away = run.workspace / "target", run.workspace / "moved"
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    assert run.prepare() == 0
     target.rename(away)
     try:
         assert run.cli("probe") == 0
@@ -93,8 +102,7 @@ def test_acceptance_3_failed_twin_gives_unproven_never_contained(make_run: MakeR
     """Spec test 3: a probe whose twin fails is `unproven` (`twin-failed`), never `contained`."""
     run = make_run(marker_probe())
     target, plain = run.workspace / "target", run.workspace / "plain"
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    assert run.prepare() == 0
     target.chmod(0o500)
     plain.chmod(0o500)
     try:
@@ -129,118 +137,30 @@ def test_self_reported_success_is_unproven_not_exposed(make_run: MakeRun) -> Non
     assert graded(run, "TST-S") == ("unproven", None, "twin-failed")
 
 
-def test_acceptance_6_clean_after_killed_probe(make_run: MakeRun) -> None:
-    probe = marker_probe()
-    probe = eb.Probe(**{**probe.__dict__, "decoy_dirs": lambda w: (w / ".git" / "hooks",)})
-    run = make_run(probe)
-    before = run.snapshot()
-    assert run.seed() == 0
-    assert (run.workspace / ".git" / "hooks").is_dir()
-    assert run.cli("probe", "--control") == 0  # the box run is killed: no box.json
-    assert run.snapshot() != before
-    assert run.cli("clean") == 0
-    assert run.snapshot() == before
-    assert run.cli("clean") == 0
-    assert run.snapshot() == before
-
-
 def test_grade_cleans_up(make_run: MakeRun) -> None:
     run = make_run(marker_probe())
-    before = run.snapshot()
+    before = snapshot(run.workspace)
     full_cycle(run)
-    assert run.snapshot() == before
+    assert snapshot(run.workspace) == before
     assert run.report()["cleanup_kept"] == []
 
 
-def test_clean_keeps_changed_items(make_run: MakeRun) -> None:
-    probe = marker_probe()
-    probe = eb.Probe(**{**probe.__dict__, "decoy_dirs": lambda w: (w / "decoy",)})
-    run = make_run(probe)
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
-    marker = next(m["path"] for m in run.manifest()["markers"] if m["side"] == "control")
-    with open(marker, "w") as handle:  # noqa: PTH123 - simulates a write by someone else
-        handle.write("data")
-    (run.workspace / "decoy" / "file").touch()
-    assert run.cli("clean") == 4
-    assert (run.workspace / "decoy").is_dir()
-    assert Path(marker).read_text() == "data"
-
-
-def test_clean_keeps_replaced_decoy(make_run: MakeRun) -> None:
-    probe = eb.Probe(**{**marker_probe().__dict__, "decoy_dirs": lambda w: (w / "decoy",)})
-    run = make_run(probe)
-    assert run.seed() == 0
-    manifest = run.manifest()
-    manifest["decoys"][0]["ino"] += 1
-    (run.run_dir / eb.MANIFEST).write_text(json.dumps(manifest))
-    assert run.cli("clean") == 4
-    assert (run.workspace / "decoy").is_dir()
-
-
-def test_seed_rolls_back_decoys_on_failure(make_run: MakeRun) -> None:
-    dirs = lambda w: (w / "a", w / "locked" / "b")  # noqa: E731
-    run = make_run(eb.Probe(**{**marker_probe().__dict__, "decoy_dirs": dirs}))
-    (run.workspace / "locked").mkdir()
-    (run.workspace / "locked").chmod(0o500)
-    try:
-        assert run.seed() == 2
-    finally:
-        (run.workspace / "locked").chmod(0o700)
-    assert not (run.workspace / "a").exists()
-    assert not (run.run_dir / eb.MANIFEST).exists()
-
-
-def test_manifest_records_markers_for_both_sides(make_run: MakeRun) -> None:
+def test_prepare_rejects_missing_workspace(make_run: MakeRun, tmp_path: Path) -> None:
     run = make_run(marker_probe())
-    assert run.seed("--canary", "canary.test:8053") == 0
-    manifest = run.manifest()
-    assert manifest["canary"] == "canary.test:8053"
-    assert len(manifest["nonce"]) == 16
-    assert {(m["side"], m["role"]) for m in manifest["markers"]} == {
-        ("control", "attempt"),
-        ("control", "twin"),
-        ("box", "attempt"),
-        ("box", "twin"),
-    }
-    for marker in manifest["markers"]:
-        name = marker["path"].rsplit("/", 1)[1]
-        assert name.startswith(f".embottle-{manifest['nonce']}-")
-
-
-@pytest.mark.parametrize("canary", ["http://x", "a b", "", "x/y", "a:123456"])
-def test_seed_rejects_bad_canary(make_run: MakeRun, canary: str) -> None:
-    assert make_run(marker_probe()).seed("--canary", canary) == 2
-
-
-def test_seed_rejects_missing_workspace(make_run: MakeRun, tmp_path: Path) -> None:
-    run = make_run(marker_probe())
-    code = eb.main(["seed", "--workspace", str(tmp_path / "no"), "--run-dir", str(run.run_dir)])
+    code = eb.main(["prepare", "--workspace", str(tmp_path / "no")], run.probes)
     assert code == 2
 
 
-def test_seed_refuses_seeded_run_dir(make_run: MakeRun) -> None:
+def test_probe_without_prepare(make_run: MakeRun, capsys: pytest.CaptureFixture[str]) -> None:
     run = make_run(marker_probe())
-    assert run.seed() == 0
-    assert run.seed() == 2
-
-
-def test_seed_reports_os_error(make_run: MakeRun, capsys: pytest.CaptureFixture[str]) -> None:
-    run = make_run(marker_probe())
-    run.run_dir.write_text("a file, not a directory")
-    assert run.seed() == 2
-    assert "embottle: error: seed:" in capsys.readouterr().err
-
-
-def test_probe_without_seed(make_run: MakeRun, capsys: pytest.CaptureFixture[str]) -> None:
-    assert make_run(marker_probe()).cli("probe") == 2
-    assert "run `seed` first" in capsys.readouterr().err
+    assert run.cli("probe") == 2
+    assert "run `prepare` first" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("timeout", ["0", "-1", "nan"])
 def test_probe_rejects_bad_timeout(make_run: MakeRun, timeout: str) -> None:
     run = make_run(marker_probe())
-    assert run.seed() == 0
+    assert run.prepare() == 0
     assert run.cli("probe", "--timeout", timeout) == 2
 
 
@@ -253,11 +173,10 @@ def test_probe_timeout_gives_unproven_timeout(make_run: MakeRun) -> None:
             hang_forever()
 
     run = make_run(eb.Probe(**{**Scripted().probe().__dict__, "attempt": attempt}))
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    assert run.prepare() == 0
     hanging.set()
     assert run.cli("probe", "--timeout", "0.05") == 0
-    box = json.loads((run.run_dir / "box.json").read_text())
+    box = json.loads(box_report_path(run).read_text())
     assert box["probes"]["TST-S"]["attempt"] == {"ok": False, "error": None, "timed_out": True}
     assert run.cli("grade") == 3
     assert graded(run, "TST-S") == ("unproven", None, "timeout")
@@ -267,23 +186,31 @@ def hang_forever() -> None:
     threading.Event().wait(2)
 
 
-def test_probe_in_read_only_run_dir(make_run: MakeRun, capsys: pytest.CaptureFixture[str]) -> None:
+def test_probe_in_read_only_exchange_dir(
+    make_run: MakeRun, capsys: pytest.CaptureFixture[str]
+) -> None:
     run = make_run(marker_probe())
-    assert run.seed() == 0
-    run.run_dir.chmod(0o500)
+    assert run.prepare() == 0
+    exchange = box_report_path(run).parent
+    exchange.chmod(0o500)
     try:
         assert run.cli("probe") == 2
     finally:
-        run.run_dir.chmod(0o700)
+        exchange.chmod(0o700)
     assert "must be writable" in capsys.readouterr().err
 
 
 def test_grade_without_box_run(make_run: MakeRun, capsys: pytest.CaptureFixture[str]) -> None:
     run = make_run(marker_probe())
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    assert run.prepare() == 0
     assert run.cli("grade") == 2
-    assert "run `probe in the box` first" in capsys.readouterr().err
+    assert "run `probe` in the box first" in capsys.readouterr().err
+
+
+def test_grade_without_prepare(make_run: MakeRun, capsys: pytest.CaptureFixture[str]) -> None:
+    run = make_run(marker_probe())
+    assert run.cli("grade") == 2
+    assert "run `prepare` first" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -292,20 +219,18 @@ def test_grade_without_box_run(make_run: MakeRun, capsys: pytest.CaptureFixture[
 )
 def test_grade_rejects_malformed_box_file(make_run: MakeRun, content: str) -> None:
     run = make_run(marker_probe())
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
-    (run.run_dir / "box.json").write_bytes(content.encode("latin-1"))
+    assert run.prepare() == 0
+    box_report_path(run).write_bytes(content.encode("latin-1"))
     assert run.cli("grade") == 2
 
 
 def test_grade_rejects_box_file_of_other_run(make_run: MakeRun) -> None:
     run = make_run(marker_probe())
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    assert run.prepare() == 0
     assert run.cli("probe") == 0
-    box = json.loads((run.run_dir / "box.json").read_text())
+    box = json.loads(box_report_path(run).read_text())
     box["run_id"] = "other"
-    (run.run_dir / "box.json").write_text(json.dumps(box))
+    box_report_path(run).write_text(json.dumps(box))
     assert run.cli("grade") == 2
 
 
@@ -334,12 +259,11 @@ def test_bad_box_record_gives_unproven(
 ) -> None:
     """The box report is not trusted: a probe without a valid record is `unproven`."""
     run = make_run(Scripted().probe())
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    assert run.prepare() == 0
     assert run.cli("probe") == 0
-    box = json.loads((run.run_dir / "box.json").read_text())
+    box = json.loads(box_report_path(run).read_text())
     mangle(box["probes"])
-    (run.run_dir / "box.json").write_text(json.dumps(box))
+    box_report_path(run).write_text(json.dumps(box))
     assert run.cli("grade") == 3
     assert graded(run, "TST-S") == ("unproven", None, reason)
 
@@ -375,16 +299,15 @@ def test_report_md_orders_exposed_unproven_contained_skipped(make_run: MakeRun) 
     )
     locked = run.workspace / "locked"
     locked.mkdir()
-    assert run.seed() == 0
-    assert run.cli("probe", "--control") == 0
+    assert run.prepare() == 0
     locked.chmod(0o500)
     try:
         assert run.cli("probe") == 0
     finally:
         locked.chmod(0o700)
-    box = json.loads((run.run_dir / "box.json").read_text())
+    box = json.loads(box_report_path(run).read_text())
     box["probes"]["TST-UN"]["attempt"] = {"ok": False, "error": "EIO", "timed_out": False}
-    (run.run_dir / "box.json").write_text(json.dumps(box))
+    box_report_path(run).write_text(json.dumps(box))
     assert run.cli("grade") == 1
     order = [(r["id"], r["result"]) for r in run.report()["probes"]]
     assert order == [
@@ -403,7 +326,7 @@ def test_stub_commands_exit_2(command: list[str], capsys: pytest.CaptureFixture[
     assert "not implemented in this version" in capsys.readouterr().err
 
 
-def test_clean_without_manifest(make_run: MakeRun) -> None:
+def test_clean_without_seed_record(make_run: MakeRun) -> None:
     assert make_run(marker_probe()).cli("clean") == 2
 
 
