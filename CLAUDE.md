@@ -8,6 +8,8 @@ answer on the host side. Spec: `SPEC.md`. Terms: `CONTEXT.md`. Decisions:
 core build is in `docs/done/feature-core.md`.
 
 - One file, `embottle.py`: Python 3.11 or newer, standard library only, Linux only.
+- `workshop/` is the 40C3 workshop kit (`README.md` there). It is not part of the tool:
+  `inject.py` is a mitmproxy addon and imports mitmproxy. Shell files pass `shellcheck`.
 - Dev tools (ruff, mypy, pytest, Hypothesis) come from `uv`. Run `uv sync --frozen` once.
 - Licence: AGPL-3.0-or-later. Every source file starts with
   `# SPDX-License-Identifier: AGPL-3.0-or-later`. Ruff rule `CPY001` checks it.
