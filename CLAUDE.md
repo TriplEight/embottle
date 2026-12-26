@@ -22,6 +22,8 @@ core build is in `docs/done/feature-core.md`.
    never proof.
 4. Write prose in ASD-STE100 style: active voice, short sentences, one idea per sentence.
 5. Add no dependency without a reason. The tool itself has none.
+6. Commits use the owner's Git identity only. No agent attribution: no agent author or
+   committer, no `Co-Authored-By` or "Generated with" lines, no agent signing keys.
 
 ## Check and test
 
