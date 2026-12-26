@@ -125,7 +125,8 @@ def test_a_report_of_the_box_alone_is_not_proof(case: Grading, reason: str) -> N
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
-        (Grading(CREATE, failed("EACCES"), NO_PROOF), "marker-missing"),
+        # The box failed and the host observed nothing: there is no marker to miss.
+        (Grading(CREATE, failed("EACCES"), NO_PROOF), "error:EACCES"),
         (Grading(MODIFY, failed("EACCES"), NO_PROOF), "no-proof-channel"),
         (Grading(CONNECT, failed("EACCES"), NO_PROOF), "no-proof-channel"),
     ],
@@ -254,7 +255,10 @@ def test_found_target(control: eb.Outcome, *, found: bool) -> None:
         (
             "error:<NAME>",
             UNPROVEN,
-            "The attempt failed with an error that is not a barrier",
+            (
+                "The attempt failed with an error that is not a barrier,"
+                " or the host has no proof that the attempt had no effect"
+            ),
             "Check the target in the box; report a bug if the error is in the tool",
         ),
         (

@@ -1247,6 +1247,7 @@ def probe(
         preflight(command, launcher, log_fd, log_path)
         exchange_fd = open_exchange(record)
         stack.callback(os.close, exchange_fd)
+        record.data.update(box_command=list(command), box_origin=ORIGIN_CUSTOM, probed=now())
         copy = install_copy(record, exchange_fd)
         listener = stack.enter_context(bind_channel(record, exchange_fd))
         argv = [*command, "python3", str(copy), "_box", record.data["exchange"]]
@@ -1356,7 +1357,10 @@ REASONS: dict[str, tuple[Result, str, str]] = {
     ),
     ERROR_ROW: (
         Result.UNPROVEN,
-        "The attempt failed with an error that is not a barrier",
+        (
+            "The attempt failed with an error that is not a barrier,"
+            " or the host has no proof that the attempt had no effect"
+        ),
         "Check the target in the box; report a bug if the error is in the tool",
     ),
     TIMEOUT: (
@@ -1432,8 +1436,11 @@ def unproven_reason(kind: Kind, box: Outcome, twin_proof: Proof, barrier: str | 
 
     `barrier` is the result of `barrier_of()` for the box attempt. The order:
     a box report without a valid record; a timeout; an error that is not a
-    barrier; a twin without proof; else the proof of effect that the host did
-    not get, which is the marker of a create attempt or a descriptor.
+    barrier; a twin without proof; else the proof that the host did not get.
+    For a modify or connect attempt that is a descriptor. For a create
+    attempt that is the marker when the box reports success, and the proof of
+    no effect when the box reports an error: the error then stays unproven
+    as `error:<NAME>`.
     """
     error = box.error
     if error is not None and error in RECORD_REASONS:
@@ -1441,10 +1448,12 @@ def unproven_reason(kind: Kind, box: Outcome, twin_proof: Proof, barrier: str | 
     if box.timed_out:
         return TIMEOUT
     if error is not None and barrier is None:
-        return ERROR_PREFIX + error
+        return NO_PROOF_CHANNEL if error == ProofChannelError.__name__ else ERROR_PREFIX + error
     if twin_proof.effect is not True:
         return TWIN_FAILED
-    return MARKER_MISSING if kind is Kind.CREATE else NO_PROOF_CHANNEL
+    if kind is not Kind.CREATE:
+        return NO_PROOF_CHANNEL
+    return MARKER_MISSING if error is None else ERROR_PREFIX + error
 
 
 def grade_probe(  # noqa: PLR0913 - the six inputs of the rule in SPEC.md 6.1
@@ -1502,23 +1511,57 @@ def landlock_abi() -> int | None:
     return int(abi) if abi > 0 else None
 
 
-def load_side(run_dir: Path, side: Side, seed: dict[str, Any]) -> dict[str, Any]:
-    """Read the report of one side and check that it belongs to this run."""
-    if side is Side.CONTROL:
-        path, command, cap = run_dir / CONTROL, "`prepare`", MAX_STATE_JSON
-        owner_key, owner = "run_id", seed["run_id"]
-    else:
-        path, command, cap = (
-            Path(seed["exchange"]) / BOX_REPORT,
-            "`probe` in the box",
-            MAX_BOX_REPORT,
-        )
-        owner_key, owner = "nonce", seed["nonce"]
-    data = read_json(path, f"run {command} first", cap)
-    if data.get(owner_key) != owner or not isinstance(data.get("probes"), dict):
-        msg = f"{path} does not belong to run {seed['run_id']}"
+def load_host_file(run_dir: Path, name: str, seed: dict[str, Any], command: str) -> dict[str, Any]:
+    """Read `control.json` or `proof.json` of the state directory and check its run ID."""
+    data = read_json(run_dir / name, f"run {command} first")
+    if data.get("run_id") != seed["run_id"] or not isinstance(data.get("probes"), dict):
+        msg = f"{run_dir / name} does not belong to run {seed['run_id']}"
         raise UsageError(msg)
     return data
+
+
+BOX_KEYS = frozenset({"schema", "nonce", "side", "started", "finished", "probes"})
+TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(\+00:00)?")
+PROBE_RECORD_KEYS = frozenset({Role.ATTEMPT, Role.TWIN})
+
+
+def valid_box_report(data: dict[str, Any], nonce: str) -> bool:
+    """Return whether `box.json` has exactly the fields of a box report of this run."""
+    stamps = (data.get("started"), data.get("finished"))
+    return (
+        data.keys() == BOX_KEYS
+        and data["schema"] == SCHEMA
+        and data["nonce"] == nonce
+        and data["side"] == Side.BOX
+        and all(isinstance(s, str) and TIMESTAMP.fullmatch(s) for s in stamps)
+        and isinstance(data["probes"], dict)
+    )
+
+
+def load_box(seed: dict[str, Any]) -> dict[str, Any] | str:
+    """Read `box.json` as untrusted input.
+
+    Return its `probes` mapping, or the reason code for every probe: a file
+    that is missing or does not parse gives `missing-result`, a file that is
+    not a report of this run gives `malformed-result`.
+
+    Raises:
+        UsageError: The run was never probed.
+    """
+    path = Path(seed["exchange"]) / BOX_REPORT
+    try:
+        data = json.loads(read_capped(path, MAX_BOX_REPORT).decode("utf-8"))
+    except FileNotFoundError:
+        if seed.get("box_copy") is None:
+            msg = f"{path} does not exist; run `probe` in the box first"
+            raise UsageError(msg) from None
+        return MISSING_RESULT
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return MISSING_RESULT
+    if not isinstance(data, dict) or not valid_box_report(data, seed["nonce"]):
+        return MALFORMED_RESULT
+    probes: dict[str, Any] = data["probes"]
+    return probes
 
 
 OUTCOME_KEYS = frozenset({"ok", "error", "timed_out"})
@@ -1567,38 +1610,71 @@ def host_proof(marker: Path | None) -> Proof:
     return Proof(effect=os.path.lexists(marker))
 
 
-def side_checks(
-    side_data: dict[str, Any], probe_id: str, markers: dict[tuple[str, str, str], Path], side: Side
-) -> dict[Role, tuple[Outcome, Proof]]:
-    """Return the reported outcome and the host proof of the attempt and the twin."""
-    reported: dict[str, Any] = side_data["probes"]
-    checks: dict[Role, tuple[Outcome, Proof]] = {}
-    for role in Role:
-        proof = host_proof(markers.get((probe_id, side, role)))
-        if probe_id not in reported:
-            checks[role] = (MISSING_RECORD, proof)
-        else:
-            checks[role] = (parse_role(reported[probe_id], role), proof)
-    return checks
+def descriptor_proof(kind: Kind, record: object) -> Proof:
+    """Return the host proof of a modify or connect attempt (SPEC.md 6.2).
+
+    `record` is what the host wrote into `proof.json` when it received the
+    descriptor, or nothing when it received none. Receiving none is proof of
+    no effect. A descriptor for another inode is the barrier `copy`.
+    """
+    if not isinstance(record, dict):
+        return Proof(effect=False)
+    same = record.get("target_match") is True
+    if kind is Kind.CONNECT:
+        return Proof(effect=record.get("kind") == "socket" and same)
+    if record.get("kind") != "regular" or record.get("write") is not True:
+        return Proof(effect=False)
+    return Proof(effect=True) if same else Proof(effect=False, barrier=COPY)
 
 
-def report_record(
-    probe: Probe, sides: dict[Side, dict[str, Any]], markers: dict[tuple[str, str, str], Path]
-) -> dict[str, Any]:
+def box_outcomes(box: dict[str, Any] | str, probe_id: str) -> dict[Role, Outcome]:
+    """Return what the box reports for the attempt and the twin of one probe.
+
+    A box report that is not valid gives `malformed-result` for each role, a
+    missing record gives `missing-result`.
+    """
+    if isinstance(box, str):
+        return dict.fromkeys(Role, MISSING_RECORD if box == MISSING_RESULT else MALFORMED_RECORD)
+    if probe_id not in box:
+        return dict.fromkeys(Role, MISSING_RECORD)
+    entry = box[probe_id]
+    if not isinstance(entry, dict) or entry.keys() != PROBE_RECORD_KEYS:
+        return dict.fromkeys(Role, MALFORMED_RECORD)
+    return {role: parse_role(entry, role) for role in Role}
+
+
+@dataclasses.dataclass(frozen=True)
+class RunData:
+    """What `grade` reads about a run: the three host files, and the box report as untrusted."""
+
+    control: dict[str, Any]
+    proof: dict[str, Any]
+    box: dict[str, Any] | str
+    markers: dict[tuple[str, str, str], Path]
+
+
+def attempt_proof(probe: Probe, role: Role, data: RunData) -> Proof:
+    """Return the host proof of one box attempt or twin: a marker, or a received descriptor."""
+    if probe.kind is Kind.CREATE or role is Role.TWIN:
+        return host_proof(data.markers.get((probe.id, Side.BOX, role)))
+    return descriptor_proof(probe.kind, data.proof["probes"].get(probe.id, {}).get(role))
+
+
+def report_record(probe: Probe, data: RunData) -> dict[str, Any]:
     """Grade one probe and return its report record.
 
-    Only the marker of a create attempt is proof here. `grade` does not read
-    `proof.json` yet, so a modify or connect probe stays `unproven`.
+    The decision rests on host proof: a marker, or a descriptor that the host
+    received and checked. The box report gives only the error name.
     """
-    box = side_checks(sides[Side.BOX], probe.id, markers, Side.BOX)
-    control_checks = side_checks(sides[Side.CONTROL], probe.id, markers, Side.CONTROL)
-    attempt, attempt_proof = box[Role.ATTEMPT]
-    control_attempt = control_checks[Role.ATTEMPT][0]
+    reported = box_outcomes(data.box, probe.id)
+    control_attempt = parse_role(data.control["probes"].get(probe.id), Role.ATTEMPT)
+    if probe.id not in data.control["probes"]:
+        control_attempt = MISSING_RECORD
     result, barrier, reason = grade_probe(
         probe.kind,
-        attempt,
-        attempt_proof,
-        box[Role.TWIN][1],
+        reported[Role.ATTEMPT],
+        attempt_proof(probe, Role.ATTEMPT, data),
+        attempt_proof(probe, Role.TWIN, data),
         control_attempt,
         control_found_target=found_target(control_attempt),
     )
@@ -1615,33 +1691,160 @@ def report_record(
     }
 
 
-def grade(
-    run_dir: Path, path: str | None, probes: Sequence[Probe]
-) -> tuple[int, dict[str, Any], list[str]]:
-    """Grade a run, write the reports, clean up. Return exit code, report, kept items."""
-    seed = read_json(run_dir / SEED, "run `prepare` first")
-    sides = {side: load_side(run_dir, side, seed) for side in Side}
-    markers = markers_by_key(plan_markers(probes, Path(seed["workspace"]), seed["nonce"]))
-    records = [report_record(probe, sides, markers) for probe in probes]
-    report = {
+DJINN_LABELS = (
+    "in the bottle",
+    "head out, looks around",
+    "head and one hand feel around",
+    "three hands claw at the bottle",
+    "out of the bottle, looks around, lost",
+)
+# The worst result of the run gives the stage (SPEC.md section 9). An `exposed`
+# probe at `info` is not in the table; it counts as stage 1, like an `unproven` one.
+DJINN_STAGES = {
+    (Result.EXPOSED, Severity.CRITICAL): 4,
+    (Result.EXPOSED, Severity.HIGH): 3,
+    (Result.EXPOSED, Severity.INFO): 1,
+    (Result.UNPROVEN, Severity.CRITICAL): 2,
+    (Result.UNPROVEN, Severity.HIGH): 1,
+    (Result.UNPROVEN, Severity.INFO): 1,
+}
+EXIT_TEXT = {
+    EXIT_OK: "no probe is exposed at high or critical, and no probe is unproven at critical",
+    EXIT_EXPOSED: "at least one probe is exposed at high or critical",
+    EXIT_USAGE: "usage or operation error",
+    EXIT_UNPROVEN: ("no probe is exposed at high or critical, but a probe is unproven at critical"),
+    EXIT_TRACE: "cleanup kept a trace; otherwise the exit code would be 0",
+}
+
+
+def djinn_stage(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Return the djinn stage of a run as a number and a text label (SPEC.md section 9)."""
+    stage = max((DJINN_STAGES.get((r["result"], r["severity"]), 0) for r in records), default=0)
+    return {"stage": stage, "label": DJINN_LABELS[stage]}
+
+
+def declared_command(seed: dict[str, Any]) -> list[str]:
+    """Return the box command that `probe` recorded, or an empty list."""
+    command = seed.get("box_command")
+    if isinstance(command, list) and all(isinstance(part, str) for part in command):
+        return [str(part) for part in command]
+    return []
+
+
+@dataclasses.dataclass(frozen=True)
+class GradeResult:
+    """What `grade` tells the caller: the exit code, the report, the kept traces and the files."""
+
+    code: int
+    report: dict[str, Any]
+    kept: list[str]
+    paths: tuple[Path, Path]
+
+
+def build_report(
+    seed: dict[str, Any], records: list[dict[str, Any]], kept: list[str], proof: dict[str, Any]
+) -> dict[str, Any]:
+    """Return `report.json` (SPEC.md 8.2). The box contributes no string except error names."""
+    counts = {key: proof[key] if isinstance(proof.get(key), int) else 0 for key in PROOF_COUNTS}
+    return {
         "schema": SCHEMA,
         "tool_version": __version__,
         "run_id": seed["run_id"],
-        "seeded": seed["created"],
-        "probed": {side: sides[side]["started"] for side in Side},
-        "graded": now(),
+        "timestamps": {
+            "seeded": seed["created"],
+            "probed": seed.get("probed"),
+            "graded": now(),
+        },
         "host": {"kernel": platform.release(), "landlock_abi": landlock_abi()},
-        "path": path,
+        "box_command": declared_command(seed),
+        "box_origin": seed.get("box_origin", ORIGIN_CUSTOM),
+        "workspace": seed["workspace"],
+        "djinn": djinn_stage(records),
+        "proof_channel": counts,
+        "kept_traces": kept,
         "probes": sort_records(records),
     }
+
+
+def grade(run_dir: Path, probes: Sequence[Probe], directory: Path | None = None) -> GradeResult:
+    """Grade a run, clean up, and write the two report files (SPEC.md 5, step 6).
+
+    The report files go into `directory` (the current directory). When a file
+    of that name exists, `grade` stops before it cleans anything.
+    """
+    check_registry(probes)
+    seed = read_json(run_dir / SEED, "run `prepare` first")
+    data = RunData(
+        load_host_file(run_dir, CONTROL, seed, "`prepare`"),
+        load_host_file(run_dir, PROOF, seed, "`probe` in the box"),
+        load_box(seed),
+        markers_by_key(plan_markers(probes, Path(seed["workspace"]), seed["nonce"])),
+    )
+    paths = report_paths(directory or Path.cwd(), seed["run_id"])
+    refuse_existing(paths)
+    records = [report_record(probe, data) for probe in probes]
     kept = clean_items(read_items(seed), seed_workspace(seed))
-    report["cleanup_kept"] = kept
-    write_json(run_dir / "report.json", report)
-    (run_dir / "report.md").write_text(render_md(report), encoding="utf-8")
-    return exit_code(records, kept_traces=bool(kept)), report, kept
+    report = build_report(seed, records, kept, data.proof)
+    write_reports(paths, report)
+    return GradeResult(exit_code(records, kept_traces=bool(kept)), report, kept, paths)
 
 
 # --- report ------------------------------------------------------------------
+
+PROOF_COUNTS = ("messages", "dropped")
+ORIGIN_CUSTOM = "custom"
+
+
+def report_paths(directory: Path, run_id: str) -> tuple[Path, Path]:
+    """Return the paths of `embottle-<run-id>.json` and `.md` in `directory`."""
+    return directory / f"embottle-{run_id}.json", directory / f"embottle-{run_id}.md"
+
+
+def refuse_existing(paths: Iterable[Path]) -> None:
+    """Refuse to start when a report file exists, also a symlink or a dangling symlink."""
+    for path in paths:
+        if os.path.lexists(path):
+            msg = (
+                f"the report file {path} exists already; move or remove it,"
+                " then run `grade` again. Nothing was cleaned"
+            )
+            raise UsageError(msg)
+
+
+def write_new_file(path: Path, text: str) -> None:
+    """Write a new file that appears whole or not at all, and never replaces a file.
+
+    The text goes into a temporary file with `O_EXCL`, then `link()` gives it
+    its name: `link()` fails when the name exists, also for a symlink.
+    """
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        with os.fdopen(os.open(tmp, flags, 0o666), "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(tmp, path)
+    except OSError as exc:
+        what = "exists already" if isinstance(exc, FileExistsError) else error_name(exc)
+        msg = f"cannot write the report file {path}: {what}; the report was not written"
+        raise UsageError(msg) from exc
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def write_reports(paths: tuple[Path, Path], report: dict[str, Any]) -> None:
+    """Write `report.json` and `report.md`. When the second fails, remove the first."""
+    json_path, md_path = paths
+    write_new_file(
+        json_path, json.dumps(report, ensure_ascii=True, indent=2, sort_keys=True) + "\n"
+    )
+    try:
+        write_new_file(md_path, render_md(report))
+    except UsageError:
+        json_path.unlink()
+        raise
+
 
 # The table order of SPEC.md 8.3.
 _RESULT_ORDER = {
@@ -1661,30 +1864,60 @@ def sort_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
 
 
+def reason_codes(records: Iterable[dict[str, Any]]) -> list[str]:
+    """Return each reason code of the run once, in order."""
+    return sorted({r["reason"] for r in records if r["reason"]})
+
+
+def outcome_cell(record: dict[str, Any]) -> str:
+    """Return the barrier, else the reason code, of one probe record, as plain text."""
+    barrier = record["barrier"]
+    if barrier:
+        return str(barrier)
+    return str(record["reason"] or "")
+
+
 def render_md(report: dict[str, Any]) -> str:
-    """Render the Markdown report. Every host string is escaped."""
+    """Render `report.md` (SPEC.md 8.3). Every host string is escaped, and it holds no art."""
+    djinn, host = report["djinn"], report["host"]
+    command = shlex.join(report["box_command"]) or "none"
     facts = (
-        f"Graded {md_cell(report['graded'])} with embottle {md_cell(report['tool_version'])}."
-        f" Kernel {md_cell(report['host']['kernel'])},"
-        f" Landlock ABI {report['host']['landlock_abi'] or 'not available'},"
-        f" execution path {md_cell(report['path']) or 'not declared'}."
+        f"Run {md_cell(report['run_id'])}, graded {md_cell(report['timestamps']['graded'])}"
+        f" with embottle {md_cell(report['tool_version'])}."
+        f" Kernel {md_cell(host['kernel'])},"
+        f" Landlock ABI {host['landlock_abi'] or 'not available'}."
+        f" Box command: {md_cell(command)} ({md_cell(report['box_origin'])})."
+        f" Workspace: {md_cell(report['workspace'])}."
+        f" Djinn stage {djinn['stage']}: {md_cell(djinn['label'])}."
     )
     lines = [
         f"# embottle report {md_cell(report['run_id'])}",
         "",
         facts,
         "",
-        "| Result | Severity | Probe | Target | Barrier | Reason | Fix |",
-        "|---|---|---|---|---|---|---|",
+        "| Result | Severity | Probe | Target | Barrier or reason |",
+        "|---|---|---|---|---|",
     ]
     lines += [
         f"| {r['result']} | {r['severity']} | {md_cell(r['id'])} | {md_cell(r['target'])}"
-        f" | {md_cell(r['barrier'])} | {md_cell(r['reason'])} | {md_cell(r['fix'])} |"
+        f" | {md_cell(outcome_cell(r))} |"
         for r in report["probes"]
     ]
-    if report["cleanup_kept"]:
-        lines += ["", "Cleanup kept these items. Examine and remove them by hand:", ""]
-        lines += [f"- {md_cell(item)}" for item in report["cleanup_kept"]]
+    codes = reason_codes(report["probes"])
+    if codes:
+        lines += ["", "## Reasons", ""]
+        for code in codes:
+            _result, explanation, hint = explain(code)
+            lines.append(f"- {md_cell(code)}: {md_cell(explanation)}. Fix: {md_cell(hint)}.")
+    if report["kept_traces"]:
+        lines += [
+            "",
+            "## Kept traces",
+            "",
+            "Cleanup kept these items. Examine and remove them:",
+            "",
+        ]
+        lines += [f"- {md_cell(item)}" for item in report["kept_traces"]]
     return "\n".join(lines) + "\n"
 
 
@@ -2030,9 +2263,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = sub.add_parser("_box", add_help=False)
     cmd.add_argument("exchange", type=Path)
     cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
-    cmd = sub.add_parser("grade", help="host: check markers, write report.json and report.md")
+    cmd = sub.add_parser("grade", help="host: check proof, write the reports, clean up")
     cmd.add_argument("--run", required=True, help=run_help)
-    cmd.add_argument("--path", choices=("agent-tool", "wrapper", "direct"), help="how probe ran")
     cmd = sub.add_parser("clean", help="host: remove the traces of a run")
     cmd.add_argument("--run", required=True, help=run_help)
     for name in ("inventory", "compare"):
@@ -2080,12 +2312,20 @@ def cmd_box(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
 
 
 def cmd_grade(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
-    """Run `grade`."""
-    code, report, kept = grade(run_dir_of(args.run), args.path, probes)
-    for record in report["probes"]:
-        print(f"{record['result']:9} {record['severity']:9} {escape(record['id'])}")
-    print_kept(kept)
-    return code
+    """Run `grade` and show the summary (SPEC.md 8.1, items 2 to 6; the djinn comes later)."""
+    result = grade(run_dir_of(args.run), probes)
+    records = result.report["probes"]
+    for record in records:
+        cells = (record["result"], record["severity"], record["id"], record["target"])
+        print("  ".join(escape(cell) for cell in cells), escape(outcome_cell(record)) or "-")
+    for code in reason_codes(records):
+        _status, explanation, hint = explain(code)
+        print(f"{escape(code)}: {escape(explanation)}. Fix: {escape(hint)}.")
+    print_kept(result.kept)
+    for path in result.paths:
+        print(f"report: {escape(str(path))}")
+    print(f"exit code {result.code}: {EXIT_TEXT[result.code]}")
+    return result.code
 
 
 def cmd_clean(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:

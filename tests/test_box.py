@@ -220,16 +220,15 @@ def test_without_a_listener_the_attempt_reports_a_proof_channel_error(make_run: 
     assert data["probes"]["TST-MOD"]["attempt"]["error"] == "ProofChannelError"
 
 
-def test_grade_does_not_call_a_modify_probe_exposed_yet(make_run: MakeRun) -> None:
-    """`grade` reads `proof.json` in the next step; until then it claims nothing."""
+def test_grade_calls_a_modify_probe_exposed_from_the_host_proof(make_run: MakeRun) -> None:
     run = make_run(MODIFY)
     (run.workspace / "cfg").write_text("a")
     assert run.prepare() == 0
     assert run.cli("probe") == 0
-    assert run.cli("grade") == 0
+    assert run.cli("grade") == 1
     assert (run.result("TST-MOD")["kind"], run.result("TST-MOD")["result"]) == (
         "modify",
-        "unproven",
+        "exposed",
     )
 
 
@@ -841,40 +840,47 @@ def test_the_box_entry_point_is_not_in_the_help() -> None:
 # --- box.json is untrusted ---------------------------------------------------
 
 
-def probed(make_run: MakeRun) -> tuple[Run, Path]:
+def probed(make_run: MakeRun, *, blocked: bool = False) -> tuple[Run, Path]:
+    """A probed run. When `blocked`, the attempt fails, so the host finds no marker."""
     run = make_run(marker_probe())
+    target = run.workspace / "target"
     assert run.prepare() == 0
-    assert run.cli("probe") == 0
+    if blocked:
+        target.chmod(0o500)
+    try:
+        assert run.cli("probe") == 0
+    finally:
+        target.chmod(0o700)
     return run, exchange_of(run)
 
 
 def test_grade_does_not_follow_a_symlink_in_place_of_box_json(
     make_run: MakeRun, tmp_path: Path
 ) -> None:
-    run, exchange = probed(make_run)
+    run, exchange = probed(make_run, blocked=True)
     report = exchange / eb.BOX_REPORT
     other = tmp_path / "other.json"
     other.write_text(report.read_text())
     report.unlink()
     report.symlink_to(other)
-    assert run.cli("grade") == 2
+    assert run.cli("grade") == 3
+    assert run.result("TST-M")["reason"] == "missing-result"
 
 
 def test_grade_does_not_wait_for_a_fifo_in_place_of_box_json(make_run: MakeRun) -> None:
-    run, exchange = probed(make_run)
+    run, exchange = probed(make_run, blocked=True)
     report = exchange / eb.BOX_REPORT
     report.unlink()
     os.mkfifo(report)
-    assert run.cli("grade") == 2
+    assert run.cli("grade") == 3
+    assert run.result("TST-M")["reason"] == "missing-result"
 
 
-def test_grade_refuses_a_box_json_over_the_size_cap(
-    make_run: MakeRun, capsys: pytest.CaptureFixture[str]
-) -> None:
-    run, exchange = probed(make_run)
+def test_grade_ignores_a_box_json_over_the_size_cap(make_run: MakeRun) -> None:
+    run, exchange = probed(make_run, blocked=True)
     (exchange / eb.BOX_REPORT).write_bytes(b" " * (eb.MAX_BOX_REPORT + 1))
-    assert run.cli("grade") == 2
-    assert "more than" in capsys.readouterr().err
+    assert run.cli("grade") == 3
+    assert run.result("TST-M")["reason"] == "missing-result"
 
 
 def test_grade_reads_a_box_json_at_the_size_cap(make_run: MakeRun) -> None:

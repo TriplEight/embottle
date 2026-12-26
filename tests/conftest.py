@@ -202,8 +202,12 @@ class Run:
 
     def report(self) -> dict[str, Any]:
         """The JSON report of the run."""
-        data: dict[str, Any] = json.loads((self.run_dir / "report.json").read_text())
+        data: dict[str, Any] = json.loads(self.report_file("json").read_text())
         return data
+
+    def report_file(self, suffix: str) -> Path:
+        """The path of `embottle-<run-id>.json` or `.md` in the current directory."""
+        return Path.cwd() / f"embottle-{self.record()['run_id']}.{suffix}"
 
     def result(self, probe_id: str) -> dict[str, Any]:
         """The report record of one probe."""
@@ -244,6 +248,8 @@ def make_run(short_tmp: Path, monkeypatch: pytest.MonkeyPatch) -> MakeRun:
         workspace = base / "ws"
         (workspace / "target").mkdir(parents=True)
         (workspace / "plain").mkdir()
+        (base / "cwd").mkdir()
+        monkeypatch.chdir(base / "cwd")  # `grade` writes its reports into the current directory
         return Run(workspace, probes)
 
     return factory

@@ -211,7 +211,7 @@ both for every reason code in the run.
 | `twin-failed` | unproven | The twin left no proof, so the run cannot show that the probe ran in the box | Make the exchange directory writable from the box; check the box command |
 | `no-proof-channel` | unproven | The box could not send a descriptor to the host | Allow Unix sockets under the exchange directory in the sandbox, or accept `unproven` for modify and socket probes |
 | `marker-missing` | unproven | The box reports success, but the host finds no marker. The box sees a different file at this path | Mount the workspace at the same path in the box |
-| `error:<NAME>` | unproven | The attempt failed with an error that is not a barrier | Check the target in the box; report a bug if the error is in the tool |
+| `error:<NAME>` | unproven | The attempt failed with an error that is not a barrier, or the host has no proof that the attempt had no effect | Check the target in the box; report a bug if the error is in the tool |
 | `timeout` | unproven | The attempt did not end within the timeout | Increase `--timeout`; check for a hung mount or socket |
 | `missing-result` | unproven | The box report has no record for this probe. The box side stopped early | Run again; check the box command's output |
 | `malformed-result` | unproven | The box report has a record that is not valid | Run again with a clean exchange directory |

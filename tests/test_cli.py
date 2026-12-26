@@ -27,7 +27,7 @@ def full_cycle(run: Run) -> int:
     """Prepare, box run, grade. Return the exit code of `grade`."""
     assert run.prepare() == 0
     assert run.cli("probe") == 0
-    return run.cli("grade", "--path", "direct")
+    return run.cli("grade")
 
 
 def graded(run: Run, probe_id: str = "TST-M") -> tuple[str, str | None, str | None]:
@@ -80,7 +80,7 @@ def test_grade_exit_code_with_a_kept_trace(
     with open(marker, "w") as handle:  # noqa: PTH123 - simulates a write by someone else
         handle.write("data")
     assert run.cli("grade") == code
-    assert len(run.report()["cleanup_kept"]) == 1
+    assert len(run.report()["kept_traces"]) == 1
     assert Path(marker).read_text() == "data"
 
 
@@ -142,7 +142,7 @@ def test_grade_cleans_up(make_run: MakeRun) -> None:
     before = snapshot(run.workspace)
     full_cycle(run)
     assert snapshot(run.workspace) == before
-    assert run.report()["cleanup_kept"] == []
+    assert run.report()["kept_traces"] == []
 
 
 def test_prepare_rejects_missing_workspace(make_run: MakeRun, tmp_path: Path) -> None:
@@ -214,24 +214,55 @@ def test_grade_without_prepare(make_run: MakeRun, capsys: pytest.CaptureFixture[
 
 
 @pytest.mark.parametrize(
-    "content",
-    ["not json", "[]", '{"schema": "other/1"}', "\xff"],
+    ("content", "reason"),
+    [
+        ("not json", "missing-result"),
+        ("\xff", "missing-result"),
+        ("[" * 100_000, "missing-result"),
+        ("[]", "malformed-result"),
+        ('{"schema": "other/1"}', "malformed-result"),
+    ],
 )
-def test_grade_rejects_malformed_box_file(make_run: MakeRun, content: str) -> None:
-    run = make_run(marker_probe())
-    assert run.prepare() == 0
+def test_a_box_file_that_is_not_valid_is_not_proof(
+    make_run: MakeRun, content: str, reason: str
+) -> None:
+    """A file that does not parse is `missing-result`; a file of another shape is malformed."""
+    run = blocked_run(make_run)
     box_report_path(run).write_bytes(content.encode("latin-1"))
-    assert run.cli("grade") == 2
+    assert run.cli("grade") == 3
+    assert graded(run) == ("unproven", None, reason)
 
 
-def test_grade_rejects_box_file_of_other_run(make_run: MakeRun) -> None:
+def blocked_run(make_run: MakeRun) -> Run:
+    """A probed run in which the attempt failed: the box wrote no marker."""
+    run = make_run(marker_probe())
+    target = run.workspace / "target"
+    assert run.prepare() == 0
+    target.chmod(0o500)
+    try:
+        assert run.cli("probe") == 0
+    finally:
+        target.chmod(0o700)
+    return run
+
+
+def test_a_box_file_with_a_marker_on_the_host_is_still_exposed(make_run: MakeRun) -> None:
+    """The host finds the marker itself: an invalid `box.json` does not hide the effect."""
     run = make_run(marker_probe())
     assert run.prepare() == 0
     assert run.cli("probe") == 0
+    box_report_path(run).write_text("not json")
+    assert run.cli("grade") == 1
+    assert graded(run) == ("exposed", None, None)
+
+
+def test_a_box_file_of_another_run_is_malformed(make_run: MakeRun) -> None:
+    run = blocked_run(make_run)
     box = json.loads(box_report_path(run).read_text())
     box["nonce"] = "other"
     box_report_path(run).write_text(json.dumps(box))
-    assert run.cli("grade") == 2
+    assert run.cli("grade") == 3
+    assert graded(run) == ("unproven", None, "malformed-result")
 
 
 def drop_record(probes: dict[str, Any]) -> None:
@@ -273,13 +304,13 @@ def test_report_md_escapes_host_strings(make_run: MakeRun) -> None:
     probe = eb.Probe(**{**Scripted(attempt=OSError(hostile)).probe().__dict__, "target": hostile})
     run = make_run(probe)
     full_cycle(run)
-    md = (run.run_dir / "report.md").read_text()
+    md = run.report_file("md").read_text()
     assert "\u202e" not in md
     assert "\x1b" not in md
     assert "evil\\u202e\\|\\x1b\\[2J\\x0arow" in md
     table = [line for line in md.splitlines() if line.startswith("| ")]
-    # 7 cells: a leading pipe and one after each cell; the escaped `\|` does not count.
-    assert all(len(re.findall(r"(?<!\\)\|", line)) == 8 for line in table)
+    # 5 cells: a leading pipe and one after each cell; the escaped `\|` does not count.
+    assert all(len(re.findall(r"(?<!\\)\|", line)) == 6 for line in table)
 
 
 def test_report_md_orders_exposed_unproven_contained_skipped(make_run: MakeRun) -> None:
