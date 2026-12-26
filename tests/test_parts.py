@@ -215,7 +215,10 @@ def test_landlock_abi_without_libc(monkeypatch: pytest.MonkeyPatch) -> None:
     "ids", [["TST-1", "TST-1"], ["bad id"], ["TST-1/../x"], ["TST-"], ["x" * 40]]
 )
 def test_check_registry_rejects(ids: list[str]) -> None:
-    probes = [eb.Probe(i, "t", eb.Severity.INFO, lambda _: None, lambda _: None, "f") for i in ids]
+    probes = [
+        eb.Probe(id=i, target="t", severity=eb.Severity.INFO, fix="f", attempt=lambda _: None)
+        for i in ids
+    ]
     with pytest.raises(ValueError, match="bad probe registry"):
         eb.check_registry(probes)
 

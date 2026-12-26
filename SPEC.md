@@ -93,8 +93,10 @@ stdin is not a TTY and an input is missing, `run` exits 2 and names the missing 
 | `compare BEFORE.json AFTER.json` | any | Lists the changes between two reports |
 | `canary --zone Z --log FILE [--dns-port N] [--http-port N]` | canary server | Section 12 |
 
-`R` is a run ID or the path of a run state directory. `_box` is the internal box-side entry
-point. It is not in `--help`.
+`R` is a run ID or the path of a run state directory. `_box EXCHANGE_DIR [--timeout S]` is the
+internal box-side entry point. It is not in `--help`. Before it creates anything, `probe` runs
+`BOXCMD... python3 --version`. When that fails, `probe` exits 2 and names the box command. The
+output of the box command goes to `box-output.log` in the state directory, never to the terminal.
 
 ## 5. Run lifecycle
 

@@ -642,7 +642,7 @@ def test_clean_of_an_unknown_run_exits_2(
 @pytest.mark.parametrize(
     "item",
     [
-        {"type": "box-copy", "path": "/x"},
+        {"type": "nonsense", "path": "/x"},
         {"type": "decoy"},
         {"type": "decoy", "path": "relative"},
         {"type": "decoy", "path": "/x", "dev": 1},
@@ -709,7 +709,8 @@ def test_clean_keeps_an_exchange_directory_that_is_read_only(
     with mode(exchange, 0o500):
         assert run.cli("clean") == 4
     err = capsys.readouterr().err
-    assert err == f"kept: {exchange / eb.BOX_REPORT}: EACCES\n"
+    names = (eb.BOX_REPORT, eb.SOCKET, eb.BOX_COPY_NAME)
+    assert sorted(err.splitlines()) == sorted(f"kept: {exchange / n}: EACCES" for n in names)
     assert exchange.is_dir()
 
 

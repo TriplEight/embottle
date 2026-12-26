@@ -13,29 +13,56 @@ import ctypes
 import dataclasses
 import enum
 import errno
+import fcntl
+import functools
+import hashlib
 import json
 import os
 import platform
 import re
 import secrets
+import selectors
+import shlex
+import signal
+import socket
 import stat
+import subprocess
 import sys
 import threading
+import time
 import unicodedata
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Iterable
 
 __version__ = "0.1.0"
 SCHEMA = "embottle/1"
 DEFAULT_TIMEOUT = 5.0
+MAX_TIMEOUT = 300.0
 SEED = "seed.json"
 CONTROL = "control.json"
+PROOF = "proof.json"
+BOX_LOG = "box-output.log"
 BOX_REPORT = "box.json"
+BOX_COPY_NAME = "embottle.py"
 SOCKET = "p"
+# Bounds of the box run (feature brief, "Failure behavior").
+RUN_GRACE = 10.0  # seconds added to the attempt timeouts for the box run timeout
+PREFLIGHT_TIMEOUT = 10.0
+MESSAGE_TIMEOUT = 1.0  # seconds to receive one proof message
+SEND_TIMEOUT = 2.0  # seconds that the box side waits for the proof channel
+MAX_MESSAGE = 4096
+MAX_PER_PROBE = 64
+MAX_PER_RUN = 4096
+MAX_BOX_REPORT = 1024 * 1024
+MAX_STATE_JSON = 16 * 1024 * 1024
+MAX_BOX_COPY = 8 * 1024 * 1024
+LISTEN_BACKLOG = 128
+POLL_INTERVAL = 0.05
 EXIT_OK, EXIT_EXPOSED, EXIT_USAGE, EXIT_UNPROVEN, EXIT_TRACE = 0, 1, 2, 3, 4
 PROBE_ID = re.compile(r"[A-Z]{2,5}-[A-Za-z0-9]{1,16}")
 RUN_ID = re.compile(r"[0-9]{8}-[0-9a-f]{8}")
@@ -153,6 +180,8 @@ class Context:
     nonce: str
     canary: str | None
     marker: Path | None
+    target: Path | None = None
+    send: Callable[[int | None], None] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -163,18 +192,26 @@ class Probe:
     turns the exception into an `Outcome`. When `attempt_dir` or `twin_dir` is
     set, the action creates the marker that `Context.marker` names, and `grade`
     checks it on the host side.
+
+    A create probe gives its own `attempt`. A modify or connect probe gives
+    `target_path` instead: the tool opens the target for append, or connects to
+    it, and sends the descriptor to the host through the proof channel. A probe
+    without a `twin` gets the twin that creates a marker in the exchange
+    directory.
     """
 
     id: str
     target: str
     severity: Severity
-    attempt: Callable[[Context], None]
-    twin: Callable[[Context], None]
     fix: str
+    kind: Kind = Kind.CREATE
+    attempt: Callable[[Context], None] | None = None
+    twin: Callable[[Context], None] | None = None
     references: References = References()
     attempt_dir: Callable[[Path], Path] | None = None
     twin_dir: Callable[[Path], Path] | None = None
     decoy_dirs: Callable[[Path], tuple[Path, ...]] | None = None
+    target_path: Callable[[Path], Path] | None = None
 
 
 PROBES: tuple[Probe, ...] = ()
@@ -187,6 +224,8 @@ class ItemType(enum.StrEnum):
     SENTINEL = "sentinel"
     MARKER = "marker"
     EXCHANGE = "exchange"
+    SOCKET = "socket"
+    BOX_COPY = "box-copy"
 
 
 @dataclasses.dataclass
@@ -202,6 +241,7 @@ class Item:
     path: Path
     dev: int | None = None
     ino: int | None = None
+    sha256: str | None = None
 
     def identified(self) -> bool:
         """Return whether the record holds the identity of the item."""
@@ -297,10 +337,29 @@ def fsync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def read_json(path: Path, hint: str) -> dict[str, Any]:
+def read_capped(path: Path, cap: int) -> bytes:
+    """Read a regular file of at most `cap` bytes without following a symlink.
+
+    The box side can replace a file with a symlink, a FIFO or a huge file, so
+    the open does not follow, does not block, and the read has a bound.
+
+    Raises:
+        OSError: The file is missing, is not a regular file, or is too large.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        raw = handle.read(cap + 1)
+    if len(raw) > cap:
+        raise OSError(errno.EFBIG, f"more than {cap} bytes")
+    return raw
+
+
+def read_json(path: Path, hint: str, cap: int = MAX_STATE_JSON) -> dict[str, Any]:
     """Read a JSON object, or raise `UsageError` with a fix hint."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_capped(path, cap).decode("utf-8"))
     except FileNotFoundError:
         msg = f"{path} does not exist; {hint}"
         raise UsageError(msg) from None
@@ -443,12 +502,26 @@ class Seed:
         record.flush()
         return record
 
+    @classmethod
+    def load(cls, run_dir: Path) -> Seed:
+        """Read the record of a run that `prepare` made."""
+        data = read_json(run_dir / SEED, "run `prepare` first")
+        record = cls(run_dir, data)
+        record.items = read_items(data)
+        return record
+
     def add(self, kind: ItemType, path: Path) -> Item:
         """Plan one item: the record names it durably before it exists."""
         item = Item(kind, path)
         self.items.append(item)
         self.flush()
         return item
+
+    def add_box_copy(self, path: Path, sha256: str) -> None:
+        """Plan the box copy of the tool with its hash: cleanup removes it only by this hash."""
+        self.data["box_copy"] = {"path": str(path), "sha256": sha256}
+        self.items.append(Item(ItemType.BOX_COPY, path, sha256=sha256))
+        self.flush()
 
     def plan(self, kind: ItemType, paths: Iterable[Path]) -> None:
         """Plan many items with one write."""
@@ -500,7 +573,13 @@ def read_items(seed: dict[str, Any]) -> list[Item]:
             " nothing: examine the run directory and remove the traces by hand"
         )
         raise UsageError(msg)
-    return [parse_item(raw) for raw in raw_items]
+    items = [parse_item(raw) for raw in raw_items]
+    copy = seed.get("box_copy")
+    if isinstance(copy, dict) and isinstance(copy.get("sha256"), str):
+        for item in items:
+            if item.kind is ItemType.BOX_COPY and str(item.path) == copy.get("path"):
+                item.sha256 = copy["sha256"]
+    return items
 
 
 # --- decoys ------------------------------------------------------------------
@@ -624,17 +703,38 @@ def check_registry(probes: Sequence[Probe]) -> None:
     if bad or len(set(ids)) != len(ids):
         msg = f"bad probe registry: invalid {bad} or duplicate IDs in {ids}"
         raise ValueError(msg)
+    for probe in probes:
+        if probe.kind is Kind.CREATE and probe.attempt is None:
+            msg = f"bad probe registry: the create probe {probe.id} has no attempt"
+            raise ValueError(msg)
+        if probe.kind is not Kind.CREATE and probe.target_path is None:
+            msg = f"bad probe registry: the {probe.kind} probe {probe.id} has no target_path"
+            raise ValueError(msg)
+
+
+def marker_dir(probe: Probe, role: Role, workspace: Path, nonce: str) -> Path | None:
+    """Return the directory of the marker of one attempt or twin, or None when it has none.
+
+    A twin that the probe does not define itself is the default twin: it creates
+    its marker in the exchange directory.
+    """
+    if role is Role.ATTEMPT:
+        return probe.attempt_dir(workspace) if probe.attempt_dir else None
+    if probe.twin_dir:
+        return probe.twin_dir(workspace)
+    return workspace / exchange_name(nonce) if probe.twin is None else None
 
 
 def plan_markers(probes: Sequence[Probe], workspace: Path, nonce: str) -> list[dict[str, str]]:
     """List every marker path that the probes can create, for both sides."""
     plan = []
     for probe in probes:
-        for role, where in ((Role.ATTEMPT, probe.attempt_dir), (Role.TWIN, probe.twin_dir)):
+        for role in Role:
+            where = marker_dir(probe, role, workspace, nonce)
             if where is None:
                 continue
             for side in Side:
-                path = where(workspace) / marker_name(nonce, side, probe.id, role)
+                path = where / marker_name(nonce, side, probe.id, role)
                 plan.append({"probe": probe.id, "side": side, "role": role, "path": str(path)})
     return plan
 
@@ -662,25 +762,107 @@ def markers_by_key(plan: list[dict[str, str]]) -> dict[tuple[str, str, str], Pat
     return {(m["probe"], m["side"], m["role"]): Path(m["path"]) for m in plan}
 
 
-def run_side(
-    seed: dict[str, Any], side: Side, timeout: float, probes: Sequence[Probe]
-) -> dict[str, Any]:
+class ProofChannelError(Exception):
+    """The box side could not send a message to the proof channel."""
+
+
+def send_proof(channel: Path, probe_id: str, role: Role, fd: int | None) -> None:
+    """Send one proof message, with at most one descriptor, to the host (SPEC.md 6.2).
+
+    Raises:
+        ProofChannelError: The host does not listen, or the sandbox stops the
+            connection. The attempt then reports this error name.
+    """
+    message = json.dumps({"probe": probe_id, "role": role}).encode() + b"\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(SEND_TIMEOUT)
+            sock.connect(os.fspath(channel))
+            socket.send_fds(sock, [message], [] if fd is None else [fd])
+    except OSError as exc:
+        msg = f"{channel}: {error_name(exc)}"
+        raise ProofChannelError(msg) from exc
+
+
+def modify_attempt(ctx: Context) -> None:
+    """Open the target for append, write no byte, and send the descriptor to the host."""
+    if ctx.target is None:
+        msg = "a modify attempt needs a target path"
+        raise ValueError(msg)
+    fd = os.open(ctx.target, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if ctx.send is not None:
+            ctx.send(fd)
+    finally:
+        os.close(fd)
+
+
+def connect_attempt(ctx: Context) -> None:
+    """Connect to the target socket, send nothing, and send the connection to the host."""
+    if ctx.target is None:
+        msg = "a connect attempt needs a target path"
+        raise ValueError(msg)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.connect(os.fspath(ctx.target))
+        if ctx.send is not None:
+            ctx.send(sock.fileno())
+
+
+def marker_twin(ctx: Context) -> None:
+    """Create the marker of the twin: the box can write to the exchange directory."""
+    if ctx.marker is None:
+        msg = "a marker twin needs a marker path"
+        raise ValueError(msg)
+    create_marker(ctx.marker)
+
+
+def action_of(probe: Probe, role: Role) -> Callable[[Context], None]:
+    """Return what the tool runs for one attempt or twin of a probe."""
+    if role is Role.TWIN:
+        return probe.twin or marker_twin
+    if probe.attempt is not None:
+        return probe.attempt
+    return modify_attempt if probe.kind is Kind.MODIFY else connect_attempt
+
+
+@dataclasses.dataclass(frozen=True)
+class Facts:
+    """What one side needs to run the probes.
+
+    On the box side, `channel` is the proof channel: a modify or connect
+    attempt sends its descriptor there. The control side has none.
+    """
+
+    workspace: Path
+    nonce: str
+    timeout: float
+    channel: Path | None = None
+
+
+def context_of(probe: Probe, role: Role, facts: Facts, marker: Path | None) -> Context:
+    """Return the facts for one attempt or twin of a probe."""
+    target = probe.target_path(facts.workspace) if probe.target_path else None
+    send = None
+    if facts.channel is not None and role is Role.ATTEMPT:
+        send = functools.partial(send_proof, facts.channel, probe.id, role)
+    return Context(facts.workspace, facts.nonce, None, marker, target, send)
+
+
+def run_side(facts: Facts, side: Side, probes: Sequence[Probe]) -> dict[str, Any]:
     """Run every probe on one side. Return the data of the report of that side."""
-    workspace, nonce = Path(seed["workspace"]), seed["nonce"]
-    markers = markers_by_key(plan_markers(probes, workspace, nonce))
+    markers = markers_by_key(plan_markers(probes, facts.workspace, facts.nonce))
     started = now()
     results: dict[str, dict[str, Any]] = {}
     for probe in probes:
         outcomes: dict[Role, Outcome] = {}
-        for role, action in ((Role.ATTEMPT, probe.attempt), (Role.TWIN, probe.twin)):
-            ctx = Context(workspace, nonce, None, markers.get((probe.id, side, role)))
-            outcomes[role] = run_action(action, ctx, timeout)
+        for role in Role:
+            ctx = context_of(probe, role, facts, markers.get((probe.id, side, role)))
+            outcomes[role] = run_action(action_of(probe, role), ctx, facts.timeout)
         results[probe.id] = {role: dataclasses.asdict(o) for role, o in outcomes.items()}
         if side is Side.CONTROL:
             results[probe.id]["found_target"] = found_target(outcomes[Role.ATTEMPT])
     return {
         "schema": SCHEMA,
-        "run_id": seed["run_id"],
         "side": side,
         "started": started,
         "finished": now(),
@@ -690,7 +872,9 @@ def run_side(
 
 def run_control(run_dir: Path, record: Seed, probes: Sequence[Probe], timeout: float) -> None:
     """Run the control attempts on the host side and write `control.json` (SPEC.md 5)."""
-    data = run_side(record.data, Side.CONTROL, timeout, probes)
+    facts = Facts(Path(record.data["workspace"]), record.data["nonce"], timeout)
+    data = run_side(facts, Side.CONTROL, probes)
+    data["run_id"] = record.data["run_id"]
     try:
         write_json(run_dir / CONTROL, data)
     except OSError as exc:
@@ -701,20 +885,388 @@ def run_control(run_dir: Path, record: Seed, probes: Sequence[Probe], timeout: f
         raise UsageError(msg) from exc
 
 
-def probe_box(run_dir: Path, timeout: float, probes: Sequence[Probe]) -> Path:
-    """Run the probes on the box side, in this process.
+EXCHANGE_NAME = re.compile(r"\.embottle-run-([0-9a-f]{16})")
 
-    The report `box.json` goes into the exchange directory.
+
+def box_main(exchange: Path, probes: Sequence[Probe], timeout: float) -> None:
+    """Run the probes on the box side and write `box.json` into the exchange directory.
+
+    The box side never reads the state directory. It learns the workspace and
+    the nonce from the name of the exchange directory.
     """
-    seed = read_json(run_dir / SEED, "run `prepare` first")
-    data = run_side(seed, Side.BOX, timeout, probes)
-    out = Path(seed["exchange"]) / BOX_REPORT
+    named = EXCHANGE_NAME.fullmatch(exchange.name)
+    if named is None or not exchange.is_absolute():
+        msg = f"{exchange} is not the absolute path of an exchange directory: .embottle-run-<nonce>"
+        raise UsageError(msg)
+    nonce = named.group(1)
+    facts = Facts(exchange.parent, nonce, timeout, exchange / SOCKET)
+    data = run_side(facts, Side.BOX, probes)
+    data["nonce"] = nonce
+    out = exchange / BOX_REPORT
     try:
         write_json(out, data)
     except OSError as exc:
         msg = f"cannot write {out}: {exc}; the exchange directory must be writable from the box"
         raise UsageError(msg) from exc
-    return out
+
+
+# --- probe: the host side ----------------------------------------------------
+
+
+class RunningBox(Protocol):
+    """A started box command: a process that leads its own process group."""
+
+    pid: int
+
+    def poll(self) -> int | None:
+        """Return the exit status, or None while the process runs."""
+
+
+Launcher = Callable[[Sequence[str], int], RunningBox]
+
+
+def start_box(argv: Sequence[str], log_fd: int) -> RunningBox:
+    """Start the box command in a new session, with its output in the log file."""
+    return subprocess.Popen(  # noqa: S603 - the operator gave this command
+        list(argv),
+        stdin=subprocess.DEVNULL,
+        stdout=log_fd,
+        stderr=log_fd,
+        start_new_session=True,
+    )
+
+
+def stop_box(box: RunningBox) -> None:
+    """Kill the process group of the box command, and wait briefly for its leader."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(box.pid, signal.SIGKILL)
+    for _ in range(100):
+        if box.poll() is not None:
+            return
+        time.sleep(POLL_INTERVAL / 5)
+
+
+def describe_command(command: Sequence[str]) -> str:
+    """Return the box command as one escaped line for a message."""
+    return escape(shlex.join(command)) if command else "(empty box command)"
+
+
+def preflight(command: Sequence[str], launcher: Launcher, log_fd: int, log: Path) -> None:
+    """Check that the box command can run `python3`, before the run creates anything."""
+    argv = [*command, "python3", "--version"]
+    try:
+        box = launcher(argv, log_fd)
+    except OSError as exc:
+        msg = (
+            f"cannot start the box command {describe_command(command)}: {error_name(exc)}; check"
+            " that the command exists and that you can run it"
+        )
+        raise UsageError(msg) from exc
+    deadline = time.monotonic() + PREFLIGHT_TIMEOUT
+    status = box.poll()
+    while status is None and time.monotonic() < deadline:
+        time.sleep(POLL_INTERVAL / 5)
+        status = box.poll()
+    stop_box(box)
+    if status != 0:
+        how = "did not end" if status is None else f"ended with status {status}"
+        msg = (
+            f"the box command {describe_command(command)} cannot run `python3 --version`: it {how}."
+            " Put python3 on the PATH of the box, or fix the box command."
+            f" Its output is in {log}"
+        )
+        raise UsageError(msg)
+
+
+def open_exchange(record: Seed) -> int:
+    """Open the exchange directory that `prepare` made, and check that it is the same directory.
+
+    Return a descriptor. The caller closes it.
+    """
+    exchange, workspace = Path(record.data["exchange"]), Path(record.data["workspace"])
+    planted = next(
+        (i for i in record.items if i.kind is ItemType.EXCHANGE and i.path == exchange), None
+    )
+    if planted is None or not planted.identified():
+        msg = f"the seed record has no exchange directory {exchange}; run `prepare` again"
+        raise UsageError(msg)
+    try:
+        parent = open_parent(exchange, workspace, {})
+        if parent is None:
+            raise FileNotFoundError(errno.ENOENT, "gone")
+        try:
+            fd = os.open(exchange.name, DIR_FLAGS | os.O_NOFOLLOW, dir_fd=parent)
+        finally:
+            os.close(parent)
+    except (KeptError, OSError) as exc:
+        msg = f"cannot open the exchange directory {exchange}: {exc}; run `prepare` again"
+        raise UsageError(msg) from exc
+    info = os.fstat(fd)
+    if (info.st_dev, info.st_ino) != (planted.dev, planted.ino):
+        os.close(fd)
+        msg = f"{exchange} is not the directory that `prepare` made; run `prepare` again"
+        raise UsageError(msg)
+    return fd
+
+
+def install_copy(record: Seed, exchange_fd: int) -> Path:
+    """Copy the running tool into the exchange directory, record first (SPEC.md 4.1).
+
+    The box may not see the path of the tool, so the box side runs this copy.
+    """
+    source = Path(__file__).read_bytes()
+    path = Path(record.data["exchange"]) / BOX_COPY_NAME
+    record.add_box_copy(path, hashlib.sha256(source).hexdigest())
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(BOX_COPY_NAME, flags, 0o644, dir_fd=exchange_fd)
+    except OSError as exc:
+        msg = (
+            f"cannot create the box copy {path}: {error_name(exc)}; the exchange directory must be"
+            " writable and must not hold this name"
+        )
+        raise UsageError(msg) from exc
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(source)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return path
+
+
+def bind_channel(record: Seed, exchange_fd: int) -> socket.socket:
+    """Bind and listen on the proof channel, record first. Return the listening socket."""
+    path = Path(record.data["exchange"]) / SOCKET
+    item = record.add(ItemType.SOCKET, path)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        try:
+            listener.bind(os.fspath(path))
+            os.chmod(SOCKET, 0o600, dir_fd=exchange_fd)
+            record.identify(item)
+            listener.listen(LISTEN_BACKLOG)
+            listener.settimeout(0.0)
+        except OSError as exc:
+            msg = f"cannot bind the proof channel {path}: {error_name(exc)}"
+            raise UsageError(msg) from exc
+    except BaseException:
+        listener.close()
+        raise
+    return listener
+
+
+def same_file(path: Path | None, info: os.stat_result) -> bool:
+    """Return whether `path` is a regular file with the device and inode of `info`."""
+    if path is None:
+        return False
+    try:
+        host = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(host.st_mode) and (host.st_dev, host.st_ino) == (info.st_dev, info.st_ino)
+
+
+def peer_of(fd: int) -> str | None:
+    """Return the path that a connected Unix socket is connected to, or None."""
+    try:
+        with socket.socket(fileno=os.dup(fd)) as sock:
+            peer = sock.getpeername()
+    except OSError:
+        return None
+    return peer if isinstance(peer, str) else None
+
+
+def inspect_descriptor(fd: int, target: Path | None) -> dict[str, Any]:
+    """Check a received descriptor at once with `fstat`, `F_GETFL` and `getpeername`.
+
+    Nothing is read from it or written to it. The record holds what the host
+    observed; `target_match` says whether it is the target of the probe.
+    """
+    info = os.fstat(fd)
+    record: dict[str, Any] = {
+        "kind": "other",
+        "dev": info.st_dev,
+        "ino": info.st_ino,
+        "write": False,
+        "peer": None,
+        "target_match": False,
+    }
+    if stat.S_ISREG(info.st_mode):
+        record["kind"] = "regular"
+        record["write"] = bool(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
+        record["target_match"] = same_file(target, info)
+    elif stat.S_ISSOCK(info.st_mode):
+        record["kind"] = "socket"
+        record["peer"] = peer_of(fd)
+        record["target_match"] = record["peer"] is not None and record["peer"] == str(target)
+    return record
+
+
+class ProofLog:
+    """The proof results of one `probe`: what the host observed on the proof channel.
+
+    The box side is untrusted. The log accepts one message per connection, and
+    checks and records every descriptor at once. A message that is not valid is
+    dropped and counted. Every received descriptor is closed, also on error.
+    """
+
+    def __init__(self, path: Path, run_id: str, workspace: Path, probes: Sequence[Probe]) -> None:
+        """Log into `path` for the probes of a run."""
+        self.path, self.run_id, self.workspace = path, run_id, workspace
+        self.by_id = {probe.id: probe for probe in probes}
+        self.records: dict[str, dict[str, dict[str, Any]]] = {}
+        self.per_probe: dict[str, int] = {}
+        self.messages = 0
+        self.dropped = 0
+
+    def write(self) -> None:
+        """Write `proof.json` into the state directory."""
+        write_json(
+            self.path,
+            {
+                "schema": SCHEMA,
+                "run_id": self.run_id,
+                "messages": self.messages,
+                "dropped": self.dropped,
+                "probes": self.records,
+            },
+        )
+
+    def receive(self, conn: socket.socket) -> None:
+        """Receive and check one message on `conn`, then close the connection."""
+        fds: list[int] = []
+        try:
+            self.messages += 1
+            if self.messages > MAX_PER_RUN:
+                self.dropped += 1
+                return
+            conn.settimeout(MESSAGE_TIMEOUT)
+            data, fds, flags, _ = socket.recv_fds(conn, MAX_MESSAGE, 2)
+            if flags & socket.MSG_CTRUNC or len(fds) > 1:
+                self.dropped += 1
+            else:
+                self.accept(data, fds)
+        except OSError:
+            self.dropped += 1
+        finally:
+            for fd in fds:
+                os.close(fd)
+            conn.close()
+
+    def parse(self, data: bytes) -> tuple[Probe, Role] | None:
+        """Return the probe and the role of a message, or None when it is not valid."""
+        try:
+            message = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(message, dict) or message.keys() != {"probe", "role"}:
+            return None
+        probe, role = self.by_id.get(message["probe"]), message["role"]
+        if probe is None or role not in tuple(Role):
+            return None
+        return probe, Role(role)
+
+    def accept(self, data: bytes, fds: list[int]) -> None:
+        """Check one message with its descriptors, and record it when it is valid."""
+        parsed = self.parse(data)
+        if parsed is None:
+            self.dropped += 1
+            return
+        probe, role = parsed
+        self.per_probe[probe.id] = self.per_probe.get(probe.id, 0) + 1
+        has_effect_kind = role is Role.ATTEMPT and probe.kind is not Kind.CREATE
+        duplicate = role in self.records.get(probe.id, {})
+        if self.per_probe[probe.id] > MAX_PER_PROBE or duplicate or (fds and not has_effect_kind):
+            self.dropped += 1
+            return
+        target = probe.target_path(self.workspace) if probe.target_path else None
+        record = inspect_descriptor(fds[0], target) if fds else {"kind": "none"}
+        self.records.setdefault(probe.id, {})[role] = record
+        self.write()
+
+
+def accept_all(listener: socket.socket, log: ProofLog, deadline: float) -> None:
+    """Receive every message that waits on the proof channel."""
+    while time.monotonic() < deadline:
+        try:
+            conn, _ = listener.accept()
+        except BlockingIOError:
+            return
+        log.receive(conn)
+
+
+def serve(listener: socket.socket, box: RunningBox, log: ProofLog, deadline: float) -> bool:
+    """Receive messages until the box command ends or the deadline passes.
+
+    Return whether the deadline passed.
+    """
+    with selectors.DefaultSelector() as selector:
+        selector.register(listener, selectors.EVENT_READ)
+        while box.poll() is None:
+            if time.monotonic() >= deadline:
+                return True
+            if selector.select(POLL_INTERVAL):
+                accept_all(listener, log, deadline)
+    accept_all(listener, log, deadline)
+    return False
+
+
+@dataclasses.dataclass(frozen=True)
+class ProbeResult:
+    """What `probe` tells the operator."""
+
+    status: int | None
+    timed_out: bool
+    report: bool
+    messages: int
+    dropped: int
+    log: Path
+
+
+def probe(
+    run_dir: Path,
+    timeout: float,
+    probes: Sequence[Probe],
+    command: Sequence[str],
+    launcher: Launcher = start_box,
+) -> ProbeResult:
+    """Run the box side through the box command and receive its proof (SPEC.md 5, step 4).
+
+    The box command runs in a new session. At the end of the run, or at the
+    run timeout, the tool kills the whole process group.
+    """
+    check_registry(probes)
+    record = Seed.load(run_dir)
+    if record.data["box_copy"] is not None:
+        msg = f"run {record.data['run_id']} has been probed already; clean it and prepare again"
+        raise UsageError(msg)
+    log_path = run_dir / BOX_LOG
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC
+    with contextlib.ExitStack() as stack:
+        log_fd = os.open(log_path, flags, 0o600)
+        stack.callback(os.close, log_fd)
+        preflight(command, launcher, log_fd, log_path)
+        exchange_fd = open_exchange(record)
+        stack.callback(os.close, exchange_fd)
+        copy = install_copy(record, exchange_fd)
+        listener = stack.enter_context(bind_channel(record, exchange_fd))
+        argv = [*command, "python3", str(copy), "_box", record.data["exchange"]]
+        argv += ["--timeout", repr(timeout)]
+        log = ProofLog(
+            run_dir / PROOF, record.data["run_id"], Path(record.data["workspace"]), probes
+        )
+        deadline = time.monotonic() + 2 * len(probes) * timeout + RUN_GRACE
+        try:
+            box = launcher(argv, log_fd)
+        except OSError as exc:
+            msg = f"cannot start the box command {describe_command(command)}: {error_name(exc)}"
+            raise UsageError(msg) from exc
+        try:
+            timed_out = serve(listener, box, log, deadline)
+        finally:
+            stop_box(box)
+            log.write()
+        report = os.path.lexists(Path(record.data["exchange"]) / BOX_REPORT)
+        return ProbeResult(box.poll(), timed_out, report, log.messages, log.dropped, log_path)
 
 
 # --- prepare -----------------------------------------------------------------
@@ -953,11 +1505,17 @@ def landlock_abi() -> int | None:
 def load_side(run_dir: Path, side: Side, seed: dict[str, Any]) -> dict[str, Any]:
     """Read the report of one side and check that it belongs to this run."""
     if side is Side.CONTROL:
-        path, command = run_dir / CONTROL, "`prepare`"
+        path, command, cap = run_dir / CONTROL, "`prepare`", MAX_STATE_JSON
+        owner_key, owner = "run_id", seed["run_id"]
     else:
-        path, command = Path(seed["exchange"]) / BOX_REPORT, "`probe` in the box"
-    data = read_json(path, f"run {command} first")
-    if data.get("run_id") != seed["run_id"] or not isinstance(data.get("probes"), dict):
+        path, command, cap = (
+            Path(seed["exchange"]) / BOX_REPORT,
+            "`probe` in the box",
+            MAX_BOX_REPORT,
+        )
+        owner_key, owner = "nonce", seed["nonce"]
+    data = read_json(path, f"run {command} first", cap)
+    if data.get(owner_key) != owner or not isinstance(data.get("probes"), dict):
         msg = f"{path} does not belong to run {seed['run_id']}"
         raise UsageError(msg)
     return data
@@ -1029,15 +1587,15 @@ def report_record(
 ) -> dict[str, Any]:
     """Grade one probe and return its report record.
 
-    Every probe of this version is a create attempt; modify and connect
-    attempts come with the proof channel.
+    Only the marker of a create attempt is proof here. `grade` does not read
+    `proof.json` yet, so a modify or connect probe stays `unproven`.
     """
     box = side_checks(sides[Side.BOX], probe.id, markers, Side.BOX)
     control_checks = side_checks(sides[Side.CONTROL], probe.id, markers, Side.CONTROL)
     attempt, attempt_proof = box[Role.ATTEMPT]
     control_attempt = control_checks[Role.ATTEMPT][0]
     result, barrier, reason = grade_probe(
-        Kind.CREATE,
+        probe.kind,
         attempt,
         attempt_proof,
         box[Role.TWIN][1],
@@ -1047,7 +1605,7 @@ def report_record(
     return {
         "id": probe.id,
         "target": probe.target,
-        "kind": Kind.CREATE,
+        "kind": probe.kind,
         "result": result,
         "barrier": barrier,
         "reason": reason,
@@ -1318,14 +1876,70 @@ def remove_unidentified(path: Path, dir_fd: int | None = None) -> None:
         raise KeptError(msg)
 
 
+def remove_socket(item: Item, dir_fd: int | None = None) -> None:
+    """Remove the proof channel socket if it is still the socket that the run bound."""
+    path = item.path
+    info = lstat_or_keep(path, dir_fd)
+    if info is None:
+        return
+    planted = (info.st_dev, info.st_ino) == (item.dev, item.ino)
+    if not stat.S_ISSOCK(info.st_mode) or not planted or info.st_uid != os.getuid():
+        msg = f"{path}: not the proof channel socket of this run"
+        raise KeptError(msg)
+    unlink_or_keep(path, dir_fd)
+
+
+def hash_regular(path: Path, dir_fd: int | None) -> str:
+    """Return the SHA-256 of a regular file of this user without following a symlink.
+
+    Raises:
+        KeptError: The file is not a regular file of this user, is too large,
+            or cannot be read.
+    """
+    try:
+        fd = os.open(
+            entry(path, dir_fd), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
+        )
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                msg = f"{path}: not a regular file of this user"
+                raise KeptError(msg)
+            if info.st_size > MAX_BOX_COPY:
+                msg = f"{path}: more than {MAX_BOX_COPY} bytes, so not the box copy"
+                raise KeptError(msg)
+            return hashlib.sha256(handle.read(MAX_BOX_COPY + 1)).hexdigest()
+    except OSError as exc:
+        msg = f"{path}: {error_name(exc)}"
+        raise KeptError(msg) from exc
+
+
+def remove_box_copy(item: Item, dir_fd: int | None = None) -> None:
+    """Remove the box copy if it is a regular file of this user with the recorded SHA-256."""
+    path = item.path
+    if lstat_or_keep(path, dir_fd) is None:
+        return
+    if item.sha256 is None:
+        msg = f"{path}: the record has no hash for the box copy"
+        raise KeptError(msg)
+    if hash_regular(path, dir_fd) != item.sha256:
+        msg = f"{path}: not the box copy of this run: its SHA-256 differs"
+        raise KeptError(msg)
+    unlink_or_keep(path, dir_fd)
+
+
 def remove_recorded(item: Item, dir_fd: int | None = None) -> None:
     """Remove one item of the seed record. Raise `KeptError` when it stays."""
     if item.kind is ItemType.MARKER:
         remove_marker(item.path, dir_fd)
+    elif item.kind is ItemType.BOX_COPY:
+        remove_box_copy(item, dir_fd)
     elif not item.identified():
         remove_unidentified(item.path, dir_fd)
     elif item.kind is ItemType.SENTINEL:
         remove_sentinel(item, dir_fd)
+    elif item.kind is ItemType.SOCKET:
+        remove_socket(item, dir_fd)
     elif item.kind is ItemType.EXCHANGE:
         remove_exchange(item, dir_fd)
     else:
@@ -1405,13 +2019,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     run_help = "a run ID or the path of the state directory of the run"
     cmd = sub.add_parser("prepare", help="host: new run, decoys, exchange directory, control run")
     cmd.add_argument("--workspace", type=Path, required=True, help="the agent workspace")
-    cmd = sub.add_parser("probe", help="box: run the probes on the box side")
+    cmd = sub.add_parser("probe", help="host: start the box side through a box command")
     cmd.add_argument("--run", required=True, help=run_help)
-    cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds per probe")
+    cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds per attempt")
+    cmd.add_argument("boxcmd", nargs=argparse.REMAINDER, help="-- BOXCMD...: the box command")
+    cmd = sub.add_parser("_box", add_help=False)
+    cmd.add_argument("exchange", type=Path)
+    cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     cmd = sub.add_parser("grade", help="host: check markers, write report.json and report.md")
     cmd.add_argument("--run", required=True, help=run_help)
     cmd.add_argument("--path", choices=("agent-tool", "wrapper", "direct"), help="how probe ran")
@@ -1429,12 +2047,35 @@ def cmd_prepare(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
     return EXIT_OK
 
 
-def cmd_probe(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
-    """Run `probe`."""
-    if not args.timeout > 0:
-        msg = f"--timeout must be more than 0, got {args.timeout}"
+def check_timeout(timeout: float) -> None:
+    """Refuse an attempt timeout outside (0, 300] seconds."""
+    if not 0 < timeout <= MAX_TIMEOUT:
+        msg = f"--timeout must be more than 0 and at most {MAX_TIMEOUT:g} seconds, got {timeout}"
         raise UsageError(msg)
-    print(probe_box(run_dir_of(args.run), args.timeout, probes))
+
+
+def cmd_probe(
+    args: argparse.Namespace, probes: Sequence[Probe], launcher: Launcher = start_box
+) -> int:
+    """Run `probe`. Print what happened to the box command and to the proof channel."""
+    check_timeout(args.timeout)
+    command = args.boxcmd[1:] if args.boxcmd[:1] == ["--"] else args.boxcmd
+    result = probe(run_dir_of(args.run), args.timeout, probes, command, launcher)
+    status = "killed at the run timeout" if result.timed_out else f"exit status {result.status}"
+    print(f"box command: {status}")
+    print(f"proof messages: {result.messages}, dropped: {result.dropped}")
+    if not result.report:
+        print(
+            f"warning: the box side wrote no {BOX_REPORT}; its output is in {result.log}",
+            file=sys.stderr,
+        )
+    return EXIT_OK
+
+
+def cmd_box(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
+    """Run the box side. This is the internal entry point that `probe` starts."""
+    check_timeout(args.timeout)
+    box_main(args.exchange, probes, args.timeout)
     return EXIT_OK
 
 
@@ -1463,6 +2104,7 @@ def cmd_not_implemented(_args: argparse.Namespace, _probes: Sequence[Probe]) -> 
 COMMANDS: dict[str, Callable[[argparse.Namespace, Sequence[Probe]], int]] = {
     "prepare": cmd_prepare,
     "probe": cmd_probe,
+    "_box": cmd_box,
     "grade": cmd_grade,
     "clean": cmd_clean,
     "inventory": cmd_not_implemented,
@@ -1470,11 +2112,23 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Sequence[Probe]], int]] = {
 }
 
 
-def main(argv: Sequence[str] | None = None, probes: Sequence[Probe] = PROBES) -> int:
-    """Run the CLI. Return the exit code."""
+def main(
+    argv: Sequence[str] | None = None,
+    probes: Sequence[Probe] = PROBES,
+    launcher: Launcher = start_box,
+) -> int:
+    """Run the CLI. Return the exit code.
+
+    `probes` and `launcher` are the seams of the tests: the probe registry, and
+    the function that starts the box command.
+    """
     args = build_parser().parse_args(argv)
+    handlers: dict[str, Callable[[argparse.Namespace, Sequence[Probe]], int]] = {
+        **COMMANDS,
+        "probe": functools.partial(cmd_probe, launcher=launcher),
+    }
     try:
-        return COMMANDS[args.command](args, probes)
+        return handlers[args.command](args, probes)
     except (UsageError, OSError) as exc:
         print(f"embottle: error: {args.command}: {escape(str(exc))}", file=sys.stderr)
         return EXIT_USAGE

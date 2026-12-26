@@ -81,6 +81,48 @@ class Scripted:
         )
 
 
+class ForkedBox:
+    """A box command that is a forked child in its own session: it runs `box_main` in process.
+
+    It stands in for `BOXCMD python3 <copy> _box <exchange>` so that the test probes,
+    which are Python objects, reach the box side. The real command line is in
+    `tests/test_box.py`.
+    """
+
+    def __init__(self, work: Callable[[], None]) -> None:
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - the child process
+            code = 1
+            try:
+                os.setsid()
+                work()
+                code = 0
+            finally:
+                os._exit(code)
+        self.pid = pid
+        self.status: int | None = None
+
+    def poll(self) -> int | None:
+        if self.status is None:
+            done, status = os.waitpid(self.pid, os.WNOHANG)
+            if done:
+                self.status = os.waitstatus_to_exitcode(status)
+        return self.status
+
+
+def fork_launcher(probes: Sequence[eb.Probe]) -> eb.Launcher:
+    """Return a launcher that runs the box side of `probes` in a forked child."""
+
+    def launch(argv: Sequence[str], _log_fd: int) -> eb.RunningBox:
+        if "_box" not in argv:  # the preflight: `python3 --version` works
+            return ForkedBox(lambda: None)
+        exchange = Path(argv[argv.index("_box") + 1])
+        timeout = float(argv[argv.index("--timeout") + 1])
+        return ForkedBox(lambda: eb.box_main(exchange, probes, timeout))
+
+    return launch
+
+
 Entry = tuple[int, int, int, int, int]
 
 
@@ -123,7 +165,11 @@ class Run:
         return eb.run_dir_of(self.run)
 
     def cli(self, *args: str) -> int:
-        """Run a command on this run."""
+        """Run a command on this run. `probe` gets a box command that forks the box side."""
+        if args[0] == "probe":
+            rest = args[1:] if "--" in args else (*args[1:], "--")
+            argv = ["probe", "--run", self.run, *rest]
+            return eb.main(argv, self.probes, fork_launcher(self.probes))
         return eb.main([args[0], "--run", self.run, *args[1:]], self.probes)
 
     def prepare(self, *extra: str) -> int:

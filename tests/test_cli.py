@@ -229,7 +229,7 @@ def test_grade_rejects_box_file_of_other_run(make_run: MakeRun) -> None:
     assert run.prepare() == 0
     assert run.cli("probe") == 0
     box = json.loads(box_report_path(run).read_text())
-    box["run_id"] = "other"
+    box["nonce"] = "other"
     box_report_path(run).write_text(json.dumps(box))
     assert run.cli("grade") == 2
 
