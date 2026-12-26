@@ -9,11 +9,25 @@ Bottle" (40C3, Critical Decentralisation Cluster).
 ## Status
 
 - [`SPEC.md`](SPEC.md) is the MVP spec, version 2 (redesign of 2026-12-24).
-- The core of spec version 2 is built: `run`, `prepare`, `probe`, `grade` and `clean`, the
-  result model (`exposed`, `contained`, `unproven`, `skipped`, with reason codes), the proof
-  channel and the reports. It has no real probes yet. `inventory` and `compare` exit 2
-  ("not implemented in this version"). The record of the build is in
+- Built: `run`, `prepare`, `probe`, `grade`, `clean`, `compare` and `inventory`; the result
+  model (`exposed`, `contained`, `unproven`, `skipped`, with reason codes), the proof channel
+  and the reports. The record of the core build is in
   [`docs/done/feature-core.md`](docs/done/feature-core.md).
+- Probes: P1 `CFG` (agent configuration), P2 `DEF` (deferred-execution traps), P5 `SCK`
+  (admin sockets). `inventory` covers P3 (runs outside the bottle) and part of P6 (secret
+  names). Not built yet: P4 `EGR` (needs the canary), the djinn. See [`TODO.md`](TODO.md).
+
+## Quick start
+
+```bash
+cd your-project
+python3 embottle.py run                      # asks for the box command
+python3 embottle.py run -- bwrap ... --      # or give it
+python3 embottle.py compare before.json after.json
+python3 embottle.py inventory
+```
+- [`workshop/`](workshop/README.md) has the kit for the 40C3 workshop: the practice project,
+  the bwrap bottle per module and a placeholder-token addon for mitmproxy.
 
 ## Development
 

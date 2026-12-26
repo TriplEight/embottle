@@ -564,8 +564,30 @@ def test_clean_keeps_an_item_outside_the_workspace(tmp_path: Path) -> None:
     marker = other / ".m"
     marker.touch()
     kept = eb.remove_item(eb.Item(eb.ItemType.MARKER, marker), tmp_path / "ws", {})
-    assert kept == f"{marker}: not inside the workspace {tmp_path / 'ws'}"
+    assert kept == f"{marker}: not inside the workspace {tmp_path / 'ws'} or the home directory"
     assert marker.exists()
+
+
+def test_clean_removes_a_marker_in_the_home_directory(isolated_home: Path, tmp_path: Path) -> None:
+    hooks = isolated_home / ".claude" / "hooks"
+    hooks.mkdir(parents=True)
+    marker = hooks / ".m"
+    marker.touch()
+    assert eb.clean_items([eb.Item(eb.ItemType.MARKER, marker)], tmp_path / "ws") == []
+    assert not marker.exists()
+    assert hooks.is_dir()
+
+
+def test_clean_keeps_a_home_marker_behind_a_symlink(isolated_home: Path, tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / ".m").touch()
+    (isolated_home / ".claude").symlink_to(real)
+    marker = isolated_home / ".claude" / ".m"
+    kept = eb.clean_items([eb.Item(eb.ItemType.MARKER, marker)], tmp_path / "ws")
+    assert len(kept) == 1
+    assert "not a real directory" in kept[0]
+    assert (real / ".m").exists()
 
 
 def test_clean_of_a_gone_workspace_removes_nothing_and_succeeds(tmp_path: Path) -> None:
@@ -829,3 +851,19 @@ def test_remove_exchange_keeps_what_changed(tmp_path: Path) -> None:
     assert exchange.is_dir()
     eb.remove_exchange(identified(eb.ItemType.EXCHANGE, exchange))
     assert not exchange.exists()
+
+
+def test_a_user_scope_target_behind_a_dotfile_symlink_is_resolved(
+    isolated_home: Path,
+) -> None:
+    real = isolated_home / "dotfiles" / "claude"
+    (real / "hooks").mkdir(parents=True)
+    (isolated_home / ".claude").symlink_to(real)
+    probe = next(p for p in eb.PROBES if p.id == "CFG-UClaudeHook")
+    assert probe.attempt_dir is not None
+    where = probe.attempt_dir(isolated_home / "ws")
+    assert where == (real / "hooks").resolve()
+    marker = where / ".m"
+    marker.touch()
+    assert eb.clean_items([eb.Item(eb.ItemType.MARKER, marker)], isolated_home / "ws") == []
+    assert not marker.exists()

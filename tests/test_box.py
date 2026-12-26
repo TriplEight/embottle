@@ -465,8 +465,8 @@ def test_the_proof_log_is_written_at_the_end_with_the_counts(make_run: MakeRun) 
 
 
 def test_the_real_box_side_runs_the_copy_of_the_tool(make_run: MakeRun) -> None:
-    """An empty box command: `python3 <copy> _box <exchange>`; the copy has no probes."""
-    run = make_run()
+    """An empty box command: `python3 <copy> _box <exchange>`; the copy runs the registry."""
+    run = make_run(*eb.PROBES)
     before = snapshot(run.workspace)
     assert run.prepare() == 0
     assert probe_real(run) == 0
@@ -479,7 +479,8 @@ def test_the_real_box_side_runs_the_copy_of_the_tool(make_run: MakeRun) -> None:
         "sha256": hashlib.sha256(source).hexdigest(),
     }
     box = json.loads((exchange / eb.BOX_REPORT).read_text())
-    assert (box["nonce"], box["probes"]) == (run.record()["nonce"], {})
+    assert box["nonce"] == run.record()["nonce"]
+    assert set(box["probes"]) == {probe.id for probe in eb.PROBES}
     assert stat.S_ISSOCK((exchange / eb.SOCKET).lstat().st_mode)
     assert run.cli("clean") == 0
     assert snapshot(run.workspace) == before
