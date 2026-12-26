@@ -325,7 +325,8 @@ At the end of `run` and `grade`:
 
 Run ID, tool version, timestamps, host facts (kernel version, Landlock ABI if readable), box
 command (argument list) and its origin (`preset:<name>`, `operator-declared`, `custom`),
-workspace, the djinn stage, kept traces, and:
+workspace, the djinn stage, the counts of proof channel messages that the host received and
+dropped (`proof_channel`: `messages`, `dropped`), kept traces, and:
 
 - per probe: ID, target, attempt kind, result, barrier, reason code, severity, fix text,
   references (NVIDIA control, OWASP ASI ID, talk case);

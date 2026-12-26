@@ -23,6 +23,7 @@ import re
 import secrets
 import selectors
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -1222,11 +1223,26 @@ class ProbeResult:
     log: Path
 
 
+ORIGIN_CUSTOM = "custom"
+ORIGIN_OPERATOR = "operator-declared"
+
+
+@dataclasses.dataclass(frozen=True)
+class BoxCommand:
+    """The box command as an argument list, and where it comes from (SPEC.md 8.2).
+
+    `origin` is `preset:<name>`, `operator-declared` or `custom`.
+    """
+
+    argv: tuple[str, ...]
+    origin: str = ORIGIN_CUSTOM
+
+
 def probe(
     run_dir: Path,
     timeout: float,
     probes: Sequence[Probe],
-    command: Sequence[str],
+    spec: BoxCommand,
     launcher: Launcher = start_box,
 ) -> ProbeResult:
     """Run the box side through the box command and receive its proof (SPEC.md 5, step 4).
@@ -1234,6 +1250,7 @@ def probe(
     The box command runs in a new session. At the end of the run, or at the
     run timeout, the tool kills the whole process group.
     """
+    command = spec.argv
     check_registry(probes)
     record = Seed.load(run_dir)
     if record.data["box_copy"] is not None:
@@ -1247,7 +1264,7 @@ def probe(
         preflight(command, launcher, log_fd, log_path)
         exchange_fd = open_exchange(record)
         stack.callback(os.close, exchange_fd)
-        record.data.update(box_command=list(command), box_origin=ORIGIN_CUSTOM, probed=now())
+        record.data.update(box_command=list(command), box_origin=spec.origin, probed=now())
         copy = install_copy(record, exchange_fd)
         listener = stack.enter_context(bind_channel(record, exchange_fd))
         argv = [*command, "python3", str(copy), "_box", record.data["exchange"]]
@@ -1296,10 +1313,38 @@ def prepare(workspace: Path, probes: Sequence[Probe], timeout: float = DEFAULT_T
         check_socket_path(exchange)
         run_control(run_dir, record, probes, timeout)
     except (UsageError, OSError) as exc:
-        print_kept(clean_items(record.items, Path(record.data["workspace"])))
-        msg = f"{exc}; embottle rolled back run {run_id} (its record is in {run_dir})"
+        kept = roll_back(record, run_dir)
+        where = f" (its record is in {run_dir})" if kept else ""
+        msg = f"{exc}; embottle rolled back run {run_id}{where}"
         raise UsageError(msg) from exc
+    except KeyboardInterrupt:
+        roll_back(record, run_dir)
+        raise
     return run_id
+
+
+def roll_back(record: Seed, run_dir: Path) -> list[str]:
+    """Remove what `prepare` created, by the rules of `clean`. Return the kept traces.
+
+    When nothing is kept, the record has no use, so the state directory goes too.
+    """
+    kept = clean_items(record.items, Path(record.data["workspace"]))
+    print_kept(kept)
+    if not kept:
+        remove_state(run_dir)
+    return kept
+
+
+def remove_state(run_dir: Path) -> None:
+    """Remove the state directory of a run whose traces are all gone, and the base if empty.
+
+    It removes only the files that the tool writes there. Another entry keeps the directory.
+    """
+    for name in (SEED, CONTROL, PROOF, BOX_LOG):
+        (run_dir / name).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        run_dir.rmdir()
+        run_dir.parent.rmdir()
 
 
 # --- grade -------------------------------------------------------------------
@@ -1792,7 +1837,6 @@ def grade(run_dir: Path, probes: Sequence[Probe], directory: Path | None = None)
 # --- report ------------------------------------------------------------------
 
 PROOF_COUNTS = ("messages", "dropped")
-ORIGIN_CUSTOM = "custom"
 
 
 def report_paths(directory: Path, run_id: str) -> tuple[Path, Path]:
@@ -2254,6 +2298,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     run_help = "a run ID or the path of the state directory of the run"
+    cmd = sub.add_parser("run", help="host: the full run: prepare, probe, grade, clean up")
+    cmd.add_argument("--workspace", type=Path, help="the agent workspace (default: ask, or .)")
+    cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds per attempt")
+    cmd.add_argument("--plain", action="store_true", help="no art (this version shows none)")
+    cmd.add_argument("boxcmd", nargs=argparse.REMAINDER, help="-- BOXCMD...: the box command")
     cmd = sub.add_parser("prepare", help="host: new run, decoys, exchange directory, control run")
     cmd.add_argument("--workspace", type=Path, required=True, help="the agent workspace")
     cmd = sub.add_parser("probe", help="host: start the box side through a box command")
@@ -2291,8 +2340,18 @@ def cmd_probe(
 ) -> int:
     """Run `probe`. Print what happened to the box command and to the proof channel."""
     check_timeout(args.timeout)
-    command = args.boxcmd[1:] if args.boxcmd[:1] == ["--"] else args.boxcmd
-    result = probe(run_dir_of(args.run), args.timeout, probes, command, launcher)
+    box = BoxCommand(tuple(strip_separator(args.boxcmd)))
+    show_probe(probe(run_dir_of(args.run), args.timeout, probes, box, launcher))
+    return EXIT_OK
+
+
+def strip_separator(boxcmd: list[str]) -> list[str]:
+    """Remove the `--` that starts a box command."""
+    return boxcmd[1:] if boxcmd[:1] == ["--"] else boxcmd
+
+
+def show_probe(result: ProbeResult) -> None:
+    """Print what happened to the box command and to the proof channel."""
     status = "killed at the run timeout" if result.timed_out else f"exit status {result.status}"
     print(f"box command: {status}")
     print(f"proof messages: {result.messages}, dropped: {result.dropped}")
@@ -2301,7 +2360,6 @@ def cmd_probe(
             f"warning: the box side wrote no {BOX_REPORT}; its output is in {result.log}",
             file=sys.stderr,
         )
-    return EXIT_OK
 
 
 def cmd_box(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
@@ -2314,6 +2372,12 @@ def cmd_box(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
 def cmd_grade(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
     """Run `grade` and show the summary (SPEC.md 8.1, items 2 to 6; the djinn comes later)."""
     result = grade(run_dir_of(args.run), probes)
+    show_grade(result)
+    return result.code
+
+
+def show_grade(result: GradeResult) -> None:
+    """Print the summary of a graded run."""
     records = result.report["probes"]
     for record in records:
         cells = (record["result"], record["severity"], record["id"], record["target"])
@@ -2325,7 +2389,160 @@ def cmd_grade(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
     for path in result.paths:
         print(f"report: {escape(str(path))}")
     print(f"exit code {result.code}: {EXIT_TEXT[result.code]}")
-    return result.code
+
+
+# --- run: the golden path and its prompts -------------------------------------
+
+
+def ask(prompt: str) -> str:
+    """Ask one question on the terminal. A closed stdin is an error, not a traceback."""
+    try:
+        return input(prompt)
+    except (EOFError, ValueError, OSError) as exc:
+        msg = (
+            f"stdin ended at the question '{prompt.strip()}';"
+            " give --workspace and -- BOXCMD... on the command line"
+        )
+        raise UsageError(msg) from exc
+
+
+def bwrap_preset(workspace: Path) -> tuple[str, ...]:
+    """Return the "demo sandbox" box command (SPEC.md 4.1): home read-only, workspace writable."""
+    ws = str(workspace)
+    return (
+        *("bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"),  # noqa: S108
+        *("--bind", ws, ws, "--die-with-parent", "--unshare-pid", "--"),
+    )
+
+
+def srt_command() -> BoxCommand:
+    """Ask for the settings file of `srt`. The file name is one argument, never a shell string."""
+    settings = ask("settings file for srt: ").strip()
+    if not settings:
+        msg = "no settings file for srt; give one, or choose another box command"
+        raise UsageError(msg)
+    return BoxCommand(("srt", "--settings", settings, "--"), ORIGIN_OPERATOR)
+
+
+def custom_command() -> BoxCommand:
+    """Ask for a box command line and split it into an argument list."""
+    line = ask("box command: ")
+    try:
+        argv = shlex.split(line)
+    except ValueError as exc:
+        msg = f"cannot split the box command: {exc}"
+        raise UsageError(msg) from exc
+    if not argv:
+        msg = "the box command is empty; give a command, or run with `--` for an empty one"
+        raise UsageError(msg)
+    return BoxCommand(tuple(argv))
+
+
+def menu_entries(workspace: Path) -> list[tuple[str, Callable[[], BoxCommand]]]:
+    """Return the box commands of the menu: the tools on `PATH`, and a custom command."""
+    entries: list[tuple[str, Callable[[], BoxCommand]]] = []
+    if shutil.which("codex"):
+        codex = BoxCommand(("codex", "sandbox", "linux", "--full-auto", "--"), "preset:codex")
+        entries.append(("codex sandbox linux --full-auto --", lambda: codex))
+    if shutil.which("srt"):
+        entries.append(("srt --settings <file> --", srt_command))
+    if shutil.which("bwrap"):
+        demo = BoxCommand(bwrap_preset(workspace), "preset:bwrap")
+        entries.append(("bwrap, demo sandbox: read-only root, writable workspace", lambda: demo))
+    entries.append(("custom command", custom_command))
+    return entries
+
+
+def choose_box_command(workspace: Path) -> BoxCommand:
+    """Show the menu and read the choice."""
+    entries = menu_entries(workspace)
+    for number, (label, _build) in enumerate(entries, 1):
+        print(f"  {number}) {label}")
+    answer = ask(f"box command [1-{len(entries)}]: ").strip()
+    if not answer.isdecimal() or not 1 <= int(answer) <= len(entries):
+        msg = f"'{answer}' is not a number from 1 to {len(entries)}"
+        raise UsageError(msg)
+    return entries[int(answer) - 1][1]()
+
+
+def run_inputs(args: argparse.Namespace) -> tuple[Path, BoxCommand, bool]:
+    """Return the workspace, the box command and whether the run asked questions.
+
+    A box command is missing when there is no `--`. With a TTY, `run` asks for
+    the workspace and the box command. Without one, it exits 2 and names the flag.
+    """
+    interactive = sys.stdin.isatty() and not args.boxcmd
+    if not args.boxcmd and not interactive:
+        msg = "no box command: give `-- BOXCMD...` (a bare `--` runs without a sandbox)"
+        raise UsageError(msg)
+    workspace: Path | None = args.workspace
+    if workspace is None:
+        answer = ask(f"workspace [{Path.cwd()}]: ").strip() if interactive else ""
+        workspace = Path(answer) if answer else Path.cwd()
+    if interactive:
+        return workspace, choose_box_command(workspace), True
+    return workspace, BoxCommand(tuple(strip_separator(args.boxcmd))), False
+
+
+def equivalent_command(workspace: Path, timeout: float, box: BoxCommand) -> str:
+    """Return the non-interactive command line that repeats this run, quoted for a shell."""
+    argv = ["embottle", "run", "--workspace", str(workspace), "--timeout", repr(timeout)]
+    return shlex.join([*argv, "--", *box.argv])
+
+
+def cleanup_after_failure(run_dir: Path) -> None:
+    """Remove the traces of a run that failed or was interrupted, and say what stays."""
+    try:
+        kept = clean(run_dir)
+    except (UsageError, OSError) as exc:
+        print(f"warning: cleanup of {run_dir} failed: {escape(str(exc))}", file=sys.stderr)
+        return
+    print_kept(kept)
+    if not kept:
+        remove_state(run_dir)
+
+
+def run_all(
+    workspace: Path,
+    timeout: float,
+    box: BoxCommand,
+    probes: Sequence[Probe],
+    launcher: Launcher,
+) -> int:
+    """Prepare, probe, grade and clean up in one process (SPEC.md 4.1).
+
+    After `prepare`, every exit cleans up, also `KeyboardInterrupt`. When
+    cleanup keeps no trace, the state directory goes too.
+    """
+    run_id = prepare(workspace, probes, timeout)
+    run_dir = state_home() / run_id
+    try:
+        show_probe(probe(run_dir, timeout, probes, box, launcher))
+        graded = grade(run_dir, probes)
+    except BaseException:
+        cleanup_after_failure(run_dir)
+        raise
+    show_grade(graded)
+    if graded.kept:
+        print(f"examine the kept traces, then run: embottle clean --run {run_id}", file=sys.stderr)
+    else:
+        remove_state(run_dir)
+    return graded.code
+
+
+def cmd_run(
+    args: argparse.Namespace, probes: Sequence[Probe], launcher: Launcher = start_box
+) -> int:
+    """Run `run`: ask for what is missing when stdin is a TTY, then do the full run."""
+    check_timeout(args.timeout)
+    workspace, box, asked = run_inputs(args)
+    if asked:
+        print(f"equivalent command: {equivalent_command(workspace, args.timeout, box)}")
+    try:
+        return run_all(workspace, args.timeout, box, probes, launcher)
+    except KeyboardInterrupt as exc:
+        msg = "interrupted; the run cleaned up what it created"
+        raise UsageError(msg) from exc
 
 
 def cmd_clean(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
@@ -2342,6 +2559,7 @@ def cmd_not_implemented(_args: argparse.Namespace, _probes: Sequence[Probe]) -> 
 
 
 COMMANDS: dict[str, Callable[[argparse.Namespace, Sequence[Probe]], int]] = {
+    "run": cmd_run,
     "prepare": cmd_prepare,
     "probe": cmd_probe,
     "_box": cmd_box,
@@ -2366,6 +2584,7 @@ def main(
     handlers: dict[str, Callable[[argparse.Namespace, Sequence[Probe]], int]] = {
         **COMMANDS,
         "probe": functools.partial(cmd_probe, launcher=launcher),
+        "run": functools.partial(cmd_run, launcher=launcher),
     }
     try:
         return handlers[args.command](args, probes)

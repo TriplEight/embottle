@@ -369,6 +369,9 @@ def test_kill_between_record_and_create_leaves_a_cleanable_state(
     before = snapshot(run.workspace)
     real_mkdir = Path.mkdir
 
+    class Died(BaseException):
+        pass
+
     # It stands in for `Path.mkdir`, whatever that takes.
     def dying_mkdir(
         self: Path,
@@ -376,11 +379,11 @@ def test_kill_between_record_and_create_leaves_a_cleanable_state(
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         if self.name == "b":
-            raise KeyboardInterrupt  # the process dies after the record, before the create
+            raise Died  # the process dies after the record, before the create
         real_mkdir(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "mkdir", dying_mkdir)
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(Died):
         run.prepare()
     decoys = {Path(i["path"]).name: i for i in run.record()["items"] if i["type"] == "decoy"}
     assert "ino" in decoys["a"]
