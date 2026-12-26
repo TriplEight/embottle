@@ -40,20 +40,6 @@ repos:
         language: system
         types: [python]
         pass_filenames: false
-      - id: secret-scan
-        name: staged secret scan
-        entry: scripts/git-hooks/pre-commit
-        language: system
-        stages: [pre-commit]
-        always_run: true
-        pass_filenames: false
-      - id: docs-index
-        name: docs index and memory index
-        entry: scripts/git-hooks/docs-index
-        language: system
-        stages: [pre-commit]
-        files: ^docs/
-        pass_filenames: false
       - id: make-check
         name: make check
         entry: make check

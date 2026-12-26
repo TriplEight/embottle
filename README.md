@@ -9,24 +9,23 @@ Bottle" (40C3, Critical Decentralisation Cluster).
 ## Status
 
 - [`SPEC.md`](SPEC.md) is the MVP spec, version 2 (redesign of 2026-12-24).
-- The code is moving to spec version 2. It has the v2 result model (`exposed`, `contained`,
-  `unproven`, `skipped`, with reason codes) on the commands of the old core: `seed`,
-  `probe [--control]`, `grade` and `clean`. It has no real probes yet. `inventory` and
-  `compare` exit 2 ("not implemented in this version").
-- The work to bring the code to spec version 2 is planned in `docs/`.
+- The core of spec version 2 is built: `run`, `prepare`, `probe`, `grade` and `clean`, the
+  result model (`exposed`, `contained`, `unproven`, `skipped`, with reason codes), the proof
+  channel and the reports. It has no real probes yet. `inventory` and `compare` exit 2
+  ("not implemented in this version"). The record of the build is in
+  [`docs/done/feature-core.md`](docs/done/feature-core.md).
 
 ## Development
 
 Requirements: Linux, Python ≥ 3.11, [`uv`](https://docs.astral.sh/uv/), `make`, `prek`.
 
 ```bash
-uv sync
-make check   # harness checks, ruff, mypy
-make test    # harness self-test, shellcheck, pytest
+uv sync --frozen
+make check   # ruff, ruff format --check, mypy
+make test    # pytest
 ```
 
-Project terms: [`CONTEXT.md`](CONTEXT.md). Decisions: [`docs/reference/adr/`](docs/reference/adr/). The
-workflow (plan, execute, review) follows [`METHODOLOGY.md`](METHODOLOGY.md).
+Project terms: [`CONTEXT.md`](CONTEXT.md). Decisions: [`docs/reference/adr/`](docs/reference/adr/).
 
 ## Licence
 
