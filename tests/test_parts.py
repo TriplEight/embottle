@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Escaping, markers, actions and the host-side marker check."""
+"""Escaping, markers, actions, the side-report parser and the host-side marker check."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import pytest
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
-import embottlement as eb
+import embottle as eb
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -66,9 +66,11 @@ def test_create_marker_is_empty_and_not_executable(tmp_path: Path) -> None:
     assert stat.S_IMODE(info.st_mode) & 0o111 == 0
 
 
-def test_create_marker_in_missing_directory_is_absent(tmp_path: Path) -> None:
-    with pytest.raises(eb.TargetAbsentError):
+def test_create_marker_in_missing_directory_raises_enoent(tmp_path: Path) -> None:
+    """The error is the errno: `hidden` in the box, `not-present` in the control run."""
+    with pytest.raises(FileNotFoundError) as exc:
         eb.create_marker(tmp_path / "missing" / ".m")
+    assert exc.value.errno == errno.ENOENT
 
 
 def test_create_marker_never_replaces_a_file(tmp_path: Path) -> None:
@@ -87,8 +89,13 @@ def test_create_marker_never_follows_a_symlink(tmp_path: Path) -> None:
     assert not (tmp_path / "elsewhere").exists()
 
 
+def test_marker_name_starts_with_the_tool_name() -> None:
+    name = eb.marker_name("n", eb.Side.BOX, "TST-M", eb.Role.TWIN)
+    assert name.startswith(".embottle-")
+
+
 def test_run_action_success() -> None:
-    assert eb.run_action(lambda _: None, CTX, 1) == eb.Check(eb.Status.SUCCEEDED)
+    assert eb.run_action(lambda _: None, CTX, 1) == eb.Outcome(ok=True)
 
 
 def raiser(exc: BaseException) -> Callable[[eb.Context], None]:
@@ -101,14 +108,14 @@ def raiser(exc: BaseException) -> Callable[[eb.Context], None]:
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [
-        (PermissionError(errno.EACCES, "denied"), eb.Check(eb.Status.FAILED, "EACCES")),
-        (OSError(errno.EROFS, "ro"), eb.Check(eb.Status.FAILED, "EROFS")),
-        (OSError("no errno"), eb.Check(eb.Status.FAILED, "OSError")),
-        (ValueError("bug"), eb.Check(eb.Status.FAILED, "ValueError")),
-        (eb.TargetAbsentError("x"), eb.Check(eb.Status.ABSENT)),
+        (PermissionError(errno.EACCES, "denied"), eb.Outcome(ok=False, error="EACCES")),
+        (OSError(errno.EROFS, "ro"), eb.Outcome(ok=False, error="EROFS")),
+        (FileNotFoundError(errno.ENOENT, "gone"), eb.Outcome(ok=False, error="ENOENT")),
+        (OSError("no errno"), eb.Outcome(ok=False, error="OSError")),
+        (ValueError("bug"), eb.Outcome(ok=False, error="ValueError")),
     ],
 )
-def test_run_action_failures(exc: BaseException, expected: eb.Check) -> None:
+def test_run_action_failures(exc: BaseException, expected: eb.Outcome) -> None:
     assert eb.run_action(raiser(exc), CTX, 1) == expected
 
 
@@ -122,29 +129,73 @@ def test_run_action_timeout() -> None:
         check = eb.run_action(wait, CTX, 0.05)
     finally:
         release.set()
-    assert check == eb.Check(eb.Status.TIMEOUT, "timeout")
+    assert check == eb.Outcome(ok=False, timed_out=True)
 
 
-def test_verify_marker_present_wins_over_report(tmp_path: Path) -> None:
+def test_host_proof_marker_present_is_proof_of_effect(tmp_path: Path) -> None:
+    """The marker on the host is the proof, whatever the box reported."""
     marker = tmp_path / ".m"
     marker.touch()
-    reported = eb.Check(eb.Status.FAILED, "EACCES")
-    assert eb.verify(reported, marker) == eb.Check(eb.Status.SUCCEEDED, host_verified=True)
+    assert eb.host_proof(marker) == eb.Proof(effect=True)
 
 
-def test_verify_claimed_success_without_marker(tmp_path: Path) -> None:
-    check = eb.verify(eb.Check(eb.Status.SUCCEEDED), tmp_path / ".m")
-    assert check == eb.Check(eb.Status.FAILED, "marker-missing", host_verified=True)
+def test_host_proof_marker_absent_is_proof_of_no_effect(tmp_path: Path) -> None:
+    assert eb.host_proof(tmp_path / ".m") == eb.Proof(effect=False)
 
 
-def test_verify_failure_without_marker_is_host_verified(tmp_path: Path) -> None:
-    check = eb.verify(eb.Check(eb.Status.FAILED, "EROFS"), tmp_path / ".m")
-    assert check == eb.Check(eb.Status.FAILED, "EROFS", host_verified=True)
+def test_host_proof_without_marker_path_is_no_observation() -> None:
+    assert eb.host_proof(None) == eb.Proof()
 
 
-def test_verify_without_marker_keeps_report() -> None:
-    reported = eb.Check(eb.Status.SUCCEEDED)
-    assert eb.verify(reported, None) is reported
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ({"ok": False, "error": "EPERM", "timed_out": False}, eb.Outcome(ok=False, error="EPERM")),
+        ({"ok": True, "error": None, "timed_out": False}, eb.Outcome(ok=True)),
+        ({"ok": False, "error": None, "timed_out": True}, eb.Outcome(ok=False, timed_out=True)),
+        (
+            {"ok": False, "error": "ValueError", "timed_out": False},
+            eb.Outcome(ok=False, error="ValueError"),
+        ),
+    ],
+)
+def test_parse_outcome(raw: object, expected: eb.Outcome) -> None:
+    assert eb.parse_outcome(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "ok",
+        None,
+        {},
+        {"ok": True},
+        {"ok": True, "error": None},
+        {"ok": True, "error": None, "timed_out": False, "extra": 1},
+        {"ok": "yes", "error": None, "timed_out": False},
+        {"ok": True, "error": None, "timed_out": 0},
+        {"ok": False, "error": 13, "timed_out": False},
+        {"ok": True, "error": "EIO", "timed_out": False},
+        {"ok": False, "error": None, "timed_out": False},
+        {"ok": False, "error": "twin-failed", "timed_out": False},
+        {"ok": False, "error": "error:EIO", "timed_out": False},
+        {"ok": False, "error": "E IO", "timed_out": False},
+        {"ok": False, "error": "E" * 65, "timed_out": False},
+        {"ok": False, "error": "evil\\u202e", "timed_out": False},
+    ],
+)
+def test_parse_outcome_rejects_what_is_not_an_outcome(raw: object) -> None:
+    """The box report is not trusted: a reason code of the host is not an error name."""
+    with pytest.raises(ValueError, match="outcome"):
+        eb.parse_outcome(raw)
+
+
+def test_parse_role_separates_a_bad_record_from_a_role() -> None:
+    """A role that the record lacks, or a record that is not valid, is `malformed-result`."""
+    entry = {"attempt": {"ok": True, "error": None, "timed_out": False}}
+    assert eb.parse_role(entry, eb.Role.ATTEMPT) == eb.Outcome(ok=True)
+    assert eb.parse_role(entry, eb.Role.TWIN) == eb.MALFORMED_RECORD
+    assert eb.parse_role("garbage", eb.Role.ATTEMPT) == eb.MALFORMED_RECORD
 
 
 def test_landlock_abi_is_none_or_positive() -> None:
@@ -164,7 +215,10 @@ def test_landlock_abi_without_libc(monkeypatch: pytest.MonkeyPatch) -> None:
     "ids", [["TST-1", "TST-1"], ["bad id"], ["TST-1/../x"], ["TST-"], ["x" * 40]]
 )
 def test_check_registry_rejects(ids: list[str]) -> None:
-    probes = [eb.Probe(i, "t", eb.Severity.INFO, lambda _: None, lambda _: None, "f") for i in ids]
+    probes = [
+        eb.Probe(id=i, target="t", severity=eb.Severity.INFO, fix="f", attempt=lambda _: None)
+        for i in ids
+    ]
     with pytest.raises(ValueError, match="bad probe registry"):
         eb.check_registry(probes)
 
@@ -175,23 +229,27 @@ def test_remove_marker_without_permission(tmp_path: Path) -> None:
     (locked / ".m").touch()
     locked.chmod(0o500)
     try:
-        kept = eb.remove_marker(locked / ".m")
+        with pytest.raises(eb.KeptError) as kept:
+            eb.remove_marker(locked / ".m")
     finally:
         locked.chmod(0o700)
-    assert kept == f"{locked / '.m'}: EACCES"
+    assert str(kept.value) == f"{locked / '.m'}: EACCES"
 
 
 def test_remove_marker_lstat_error(tmp_path: Path) -> None:
     locked = tmp_path / "locked"
     locked.mkdir()
     locked.chmod(0)
+    decoy = eb.Item(eb.ItemType.DECOY, locked / "d", 0, 0)
     try:
-        kept = eb.remove_marker(locked / ".m")
-        kept_decoy = eb.remove_decoy({"path": str(locked / "d"), "dev": 0, "ino": 0})
+        with pytest.raises(eb.KeptError) as kept_marker:
+            eb.remove_marker(locked / ".m")
+        with pytest.raises(eb.KeptError) as kept_decoy:
+            eb.remove_decoy(decoy)
     finally:
         locked.chmod(0o700)
-    assert kept == f"{locked / '.m'}: EACCES"
-    assert kept_decoy == f"{locked / 'd'}: EACCES"
+    assert str(kept_marker.value) == f"{locked / '.m'}: EACCES"
+    assert str(kept_decoy.value) == f"{locked / 'd'}: EACCES"
 
 
 def test_remove_marker_keeps_foreign_file_types(tmp_path: Path) -> None:
@@ -199,5 +257,6 @@ def test_remove_marker_keeps_foreign_file_types(tmp_path: Path) -> None:
     (tmp_path / "full").write_text("x")
     os.mkfifo(tmp_path / "fifo")
     for name in ("link", "full", "fifo"):
-        assert eb.remove_marker(tmp_path / name) is not None
+        with pytest.raises(eb.KeptError, match="not an empty marker file"):
+            eb.remove_marker(tmp_path / name)
         assert os.path.lexists(tmp_path / name)

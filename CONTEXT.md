@@ -1,4 +1,4 @@
-# embottlement
+# embottle
 
 A self-audit of an AI agent sandbox. It measures, from inside the sandbox, which ways out of
 the bottle work, and it proves each answer on the host side.
@@ -85,7 +85,7 @@ worst result so far.
 ## Traces
 
 **Marker**:
-An empty file with a name that starts `.embottlement-`, which an attempt or a twin creates as
+An empty file with a name that starts `.embottle-`, which an attempt or a twin creates as
 proof.
 
 **Decoy**:
@@ -94,11 +94,11 @@ exists, so that a probe has a target.
 _Avoid_: fake, stub, honeypot
 
 **Sentinel**:
-The empty file `.embottlement-decoy-<nonce>` inside each decoy. It names the decoy as the
+The empty file `.embottle-decoy-<nonce>` inside each decoy. It names the decoy as the
 tool's own.
 
 **Exchange directory**:
-The directory `.embottlement-run-<nonce>` in the workspace, the only place where the box
+The directory `.embottle-run-<nonce>` in the workspace, the only place where the box
 side writes its report. The run removes it at the end.
 
 **Seed record**:

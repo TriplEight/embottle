@@ -1,6 +1,6 @@
 # Every result claim needs host-side proof
 
-embottlement reports no false positives and no false passes. A probe is `exposed` only when
+embottle reports no false positives and no false passes. A probe is `exposed` only when
 the host side observes the effect of the attempt itself. A probe is `contained` only when the
 host side observes that the attempt had no effect, the twin had an effect, and the control
 run was `exposed`. A statement from the box side alone never gives either result; the result
