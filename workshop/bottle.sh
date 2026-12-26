@@ -62,6 +62,11 @@ if ((step >= 4)); then
         args+=(--tmpfs "$XDG_RUNTIME_DIR")
     fi
     args+=(--unsetenv SSH_AUTH_SOCK)
+    # /etc/resolv.conf is often a link into /run (systemd-resolved, NetworkManager). The
+    # empty /run breaks it, and DNS falls back to 127.0.0.1. Bind back the file only,
+    # read-only: its directory also holds the resolver's control socket.
+    resolv=$(realpath -e /etc/resolv.conf 2>/dev/null || true)
+    if [[ $resolv == /run/* ]]; then args+=(--ro-bind "$resolv" "$resolv"); fi
 fi
 
 if ((step >= 5)); then
