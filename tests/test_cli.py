@@ -351,12 +351,6 @@ def test_report_md_orders_exposed_unproven_contained_skipped(make_run: MakeRun) 
     assert graded(run, "TST-UN") == ("unproven", None, "error:EIO")
 
 
-@pytest.mark.parametrize("command", [["inventory"], ["compare", "a.json", "b.json"]])
-def test_stub_commands_exit_2(command: list[str], capsys: pytest.CaptureFixture[str]) -> None:
-    assert eb.main(command) == 2
-    assert "not implemented in this version" in capsys.readouterr().err
-
-
 def test_clean_without_seed_record(make_run: MakeRun) -> None:
     assert make_run(marker_probe()).cli("clean") == 2
 

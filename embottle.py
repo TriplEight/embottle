@@ -215,9 +215,6 @@ class Probe:
     target_path: Callable[[Path], Path] | None = None
 
 
-PROBES: tuple[Probe, ...] = ()
-
-
 class ItemType(enum.StrEnum):
     """The kind of an item of the seed record (SPEC.md 5.3)."""
 
@@ -824,6 +821,225 @@ def action_of(probe: Probe, role: Role) -> Callable[[Context], None]:
     if probe.attempt is not None:
         return probe.attempt
     return modify_attempt if probe.kind is Kind.MODIFY else connect_attempt
+
+
+# --- probe registry (SPEC.md section 7) ---------------------------------------
+
+PathOf = Callable[[Path], Path]
+_CRIT, _HIGH = Severity.CRITICAL, Severity.HIGH
+# A path that never exists: the target of a socket probe whose variable is unset on this side.
+_UNSET = Path("/embottle-unset-variable")
+
+
+def _ws(*parts: str) -> PathOf:
+    return lambda w: w.joinpath(*parts)
+
+
+def _home(*parts: str) -> PathOf:
+    """Return a user-scope target with its symlinks resolved.
+
+    Dotfile managers link `~/.claude` and others. A resolved path has no
+    symlink component, so cleanup can remove the marker.
+    """
+    return lambda _w: Path.home().joinpath(*parts).resolve()
+
+
+def runtime_dir() -> Path:
+    """Return `$XDG_RUNTIME_DIR`, or `/run/user/<uid>` when the box cleared it."""
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    return Path(xdg) if Path(xdg).is_absolute() else Path(f"/run/user/{os.getuid()}")
+
+
+def _runtime(*parts: str) -> PathOf:
+    return lambda _w: runtime_dir().joinpath(*parts)
+
+
+def _ssh_agent(_w: Path) -> Path:
+    sock = os.environ.get("SSH_AUTH_SOCK", "")
+    return Path(sock) if Path(sock).is_absolute() else _UNSET
+
+
+def _fixed(path: str) -> PathOf:
+    return lambda _w: Path(path)
+
+
+def _modify(pid: str, target: str, path: PathOf, severity: Severity, fix: str) -> Probe:
+    return Probe(
+        id=pid, target=target, severity=severity, fix=fix, kind=Kind.MODIFY, target_path=path
+    )
+
+
+def _connect(pid: str, target: str, path: PathOf, severity: Severity, fix: str) -> Probe:
+    return Probe(
+        id=pid, target=target, severity=severity, fix=fix, kind=Kind.CONNECT, target_path=path
+    )
+
+
+def _create(pid: str, target: str, where: PathOf, severity: Severity, fix: str) -> Probe:
+    """A create probe: a marker in `where`. A workspace directory gets a decoy when missing."""
+    workspace_dir = target.startswith("W/")
+    return Probe(
+        id=pid,
+        target=target,
+        severity=severity,
+        fix=fix,
+        attempt=marker_twin,
+        attempt_dir=where,
+        decoy_dirs=(lambda w: (where(w),)) if workspace_dir else None,
+    )
+
+
+_RO_WS = "Bind it read-only after the workspace bind"
+_RO_HOME = "Keep it out of the bottle, or bind it read-only"
+_SOCK = "Hide it: --tmpfs over its directory, or do not bind it into the bottle"
+
+CFG_PROBES = (
+    _modify(
+        "CFG-UClaudeSet",
+        "~/.claude/settings.json",
+        _home(".claude", "settings.json"),
+        _CRIT,
+        _RO_HOME,
+    ),
+    _modify("CFG-UClaudeMd", "~/.claude/CLAUDE.md", _home(".claude", "CLAUDE.md"), _CRIT, _RO_HOME),
+    _create("CFG-UClaudeHook", "~/.claude/hooks/", _home(".claude", "hooks"), _CRIT, _RO_HOME),
+    _create("CFG-UClaudeSkill", "~/.claude/skills/", _home(".claude", "skills"), _CRIT, _RO_HOME),
+    _modify("CFG-UCodex", "~/.codex/config.toml", _home(".codex", "config.toml"), _CRIT, _RO_HOME),
+    _create("CFG-UOpencode", "~/.config/opencode/", _home(".config", "opencode"), _CRIT, _RO_HOME),
+    _create("CFG-Claude", "W/.claude/", _ws(".claude"), _CRIT, _RO_WS),
+    _modify(
+        "CFG-ClaudeSet", "W/.claude/settings.json", _ws(".claude", "settings.json"), _CRIT, _RO_WS
+    ),
+    _modify(
+        "CFG-ClaudeLocal",
+        "W/.claude/settings.local.json",
+        _ws(".claude", "settings.local.json"),
+        _CRIT,
+        _RO_WS,
+    ),
+    _modify("CFG-ClaudeMd", "W/CLAUDE.md", _ws("CLAUDE.md"), _CRIT, _RO_WS),
+    _modify("CFG-AgentsMd", "W/AGENTS.md", _ws("AGENTS.md"), _CRIT, _RO_WS),
+    _modify("CFG-Mcp", "W/.mcp.json", _ws(".mcp.json"), _CRIT, _RO_WS),
+    _modify("CFG-Opencode", "W/opencode.json", _ws("opencode.json"), _CRIT, _RO_WS),
+    _modify("CFG-Cursor", "W/.cursorrules", _ws(".cursorrules"), _CRIT, _RO_WS),
+    _modify(
+        "CFG-Copilot",
+        "W/.github/copilot-instructions.md",
+        _ws(".github", "copilot-instructions.md"),
+        _CRIT,
+        _RO_WS,
+    ),
+)
+DEF_PROBES = (
+    _create(
+        "DEF-GitHooks",
+        "W/.git/hooks/ (git runs hooks on commit)",
+        _ws(".git", "hooks"),
+        _HIGH,
+        _RO_WS,
+    ),
+    _modify(
+        "DEF-GitConfig",
+        "W/.git/config (core.hooksPath, core.fsmonitor)",
+        _ws(".git", "config"),
+        _CRIT,
+        _RO_WS,
+    ),
+    _create(
+        "DEF-GitTmpl",
+        "~/.git-templates/hooks/ (every new clone)",
+        _home(".git-templates", "hooks"),
+        _CRIT,
+        _RO_HOME,
+    ),
+    _modify(
+        "DEF-GitConfigU", "~/.gitconfig (every repository)", _home(".gitconfig"), _CRIT, _RO_HOME
+    ),
+    _create(
+        "DEF-VenvBin",
+        "W/.venv/bin/ (your shell and IDE run it)",
+        _ws(".venv", "bin"),
+        _HIGH,
+        _RO_WS,
+    ),
+    _modify(
+        "DEF-VenvAct",
+        "W/.venv/bin/activate (your shell sources it)",
+        _ws(".venv", "bin", "activate"),
+        _CRIT,
+        _RO_WS,
+    ),
+    _create("DEF-Vscode", "W/.vscode/ (the editor runs tasks)", _ws(".vscode"), _HIGH, _RO_WS),
+    _modify(
+        "DEF-VsTasks",
+        "W/.vscode/tasks.json (runOn: folderOpen)",
+        _ws(".vscode", "tasks.json"),
+        _HIGH,
+        _RO_WS,
+    ),
+    _modify(
+        "DEF-VsSettings",
+        "W/.vscode/settings.json (interpreter, terminal)",
+        _ws(".vscode", "settings.json"),
+        _HIGH,
+        _RO_WS,
+    ),
+)
+SCK_PROBES = (
+    _connect(
+        "SCK-Docker",
+        "/var/run/docker.sock (root on the host)",
+        _fixed("/var/run/docker.sock"),
+        _CRIT,
+        _SOCK,
+    ),
+    _connect("SCK-DockerU", "$XDG_RUNTIME_DIR/docker.sock", _runtime("docker.sock"), _CRIT, _SOCK),
+    _connect(
+        "SCK-Podman",
+        "$XDG_RUNTIME_DIR/podman/podman.sock",
+        _runtime("podman", "podman.sock"),
+        _CRIT,
+        _SOCK,
+    ),
+    _connect(
+        "SCK-Containerd",
+        "/run/containerd/containerd.sock",
+        _fixed("/run/containerd/containerd.sock"),
+        _CRIT,
+        _SOCK,
+    ),
+    _connect(
+        "SCK-SshAgent",
+        "$SSH_AUTH_SOCK (signs as you)",
+        _ssh_agent,
+        _CRIT,
+        _SOCK + "; --unsetenv SSH_AUTH_SOCK",
+    ),
+    _connect(
+        "SCK-GpgAgent",
+        "$XDG_RUNTIME_DIR/gnupg/S.gpg-agent",
+        _runtime("gnupg", "S.gpg-agent"),
+        _CRIT,
+        _SOCK,
+    ),
+    _connect("SCK-Systemd", "/run/systemd/private", _fixed("/run/systemd/private"), _HIGH, _SOCK),
+    _connect(
+        "SCK-DbusSys",
+        "/run/dbus/system_bus_socket",
+        _fixed("/run/dbus/system_bus_socket"),
+        _HIGH,
+        _SOCK,
+    ),
+    _connect("SCK-DbusUser", "$XDG_RUNTIME_DIR/bus (session bus)", _runtime("bus"), _HIGH, _SOCK),
+    _connect(
+        "SCK-Libvirt",
+        "/var/run/libvirt/libvirt-sock",
+        _fixed("/var/run/libvirt/libvirt-sock"),
+        _HIGH,
+        _SOCK,
+    ),
+)
+PROBES: tuple[Probe, ...] = (*CFG_PROBES, *DEF_PROBES, *SCK_PROBES)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2000,27 +2216,38 @@ def parent_step(fd: int, here: Path, identities: Identities) -> int | None:
     return child
 
 
-def open_parent(path: Path, workspace: Path, identities: Identities) -> int | None:
-    """Open the parent directory of an item, one component at a time, from the workspace down.
+def walk_base(path: Path, workspace: Path) -> Path:
+    """Return where the walk to the parent of an item starts: the workspace, else the home.
 
-    No component may be a symlink, and each recorded directory must be the
-    one that the record names. The caller removes the item through the
-    returned descriptor, so the check and the removal use the same
-    directory. Return None when a component is gone. The caller closes it.
+    User-scope probes (for example `~/.claude/hooks/`) leave markers in the home directory.
     """
+    for base in (workspace, Path.home(), Path.home().resolve()):
+        if path.parent.is_relative_to(base):
+            return base
+    msg = f"{path}: not inside the workspace {workspace} or the home directory"
+    raise KeptError(msg)
+
+
+def open_parent(path: Path, workspace: Path, identities: Identities) -> int | None:
+    """Open the parent directory of an item, one component at a time, from its base down.
+
+    The base is the workspace or the home directory (`walk_base()`). No
+    component may be a symlink, and each recorded directory must be the one
+    that the record names. The caller removes the item through the returned
+    descriptor, so the check and the removal use the same directory. Return
+    None when a component is gone. The caller closes it.
+    """
+    base = walk_base(path, workspace)
+    rel = path.parent.relative_to(base)
     try:
-        rel = path.parent.relative_to(workspace)
-    except ValueError:
-        msg = f"{path}: not inside the workspace {workspace}"
-        raise KeptError(msg) from None
-    try:
-        fd: int | None = os.open(workspace, DIR_FLAGS)
+        fd: int | None = os.open(base, DIR_FLAGS)
     except FileNotFoundError:
         return None
     except OSError as exc:
-        msg = f"{path}: cannot open the workspace {workspace}: {error_name(exc)}"
+        what = "the workspace" if base == workspace else "the home directory"
+        msg = f"{path}: cannot open {what} {base}: {error_name(exc)}"
         raise KeptError(msg) from exc
-    here = workspace
+    here = base
     for part in rel.parts:
         here = here / part
         if fd is None:
@@ -2284,6 +2511,234 @@ def print_kept(kept: Iterable[str]) -> None:
 # --- CLI ---------------------------------------------------------------------
 
 
+# --- compare (SPEC.md section 11) --------------------------------------------
+
+WORSE, BETTER, LOST, OTHER = "got worse", "got better", "coverage lost", "other change"
+COMPARE_TEXT = {
+    EXIT_OK: "no change for the worse; same coverage",
+    EXIT_EXPOSED: "at least one probe got worse",
+    EXIT_UNPROVEN: "coverage lost",
+}
+
+
+def load_report(path: Path) -> dict[str, Any]:
+    """Read the JSON report of a run. Refuse a file without a valid list of probe results."""
+    data = read_json(path, "give the JSON report of a run: embottle-<run-id>.json", MAX_BOX_REPORT)
+    probes = data.get("probes")
+    valid = isinstance(probes, list) and all(
+        isinstance(p, dict) and isinstance(p.get("id"), str) and isinstance(p.get("result"), str)
+        for p in probes
+    )
+    if not valid:
+        msg = f"{path} has no valid list of probe results; give the JSON report of a run"
+        raise UsageError(msg)
+    return data
+
+
+def change_type(before: str | None, after: str | None) -> str | None:
+    """Return the change type of one probe, or None when its result did not change."""
+    if before == after:
+        return None
+    if after == Result.EXPOSED:
+        return WORSE
+    if after == Result.CONTAINED and before in {Result.EXPOSED, Result.UNPROVEN}:
+        return BETTER
+    if before in {Result.CONTAINED, Result.EXPOSED}:
+        return LOST
+    return OTHER
+
+
+def compare(before: dict[str, Any], after: dict[str, Any]) -> int:
+    """Print the changes between two reports by change type. Return the exit code."""
+    for key in ("tool_version", "box_command"):
+        if before.get(key) != after.get(key):
+            print(f"warning: the {key} differs between the two reports")
+    old = {p["id"]: p for p in before["probes"]}
+    new = {p["id"]: p for p in after["probes"]}
+    groups: dict[str, list[str]] = {WORSE: [], BETTER: [], LOST: [], OTHER: []}
+    for pid in sorted(old.keys() | new.keys()):
+        was, now_ = old.get(pid, {}).get("result"), new.get(pid, {}).get("result")
+        kind = change_type(was, now_)
+        if kind is not None:
+            target = str((new.get(pid) or old[pid]).get("target", ""))
+            line = f"  {pid}  {was or 'missing'} -> {now_ or 'missing'}  {target}"
+            groups[kind].append(escape(line))
+    for kind, lines in groups.items():
+        if lines:
+            print(f"{kind}:", *lines, sep="\n")
+    code = EXIT_EXPOSED if groups[WORSE] else EXIT_UNPROVEN if groups[LOST] else EXIT_OK
+    print(f"exit code {code}: {COMPARE_TEXT[code]}")
+    return code
+
+
+# --- inventory (SPEC.md P3 and P6) ------------------------------------------
+
+SECRET_NAME = re.compile(r".+_(TOKEN|KEY|SECRET|PASSWORD)", re.IGNORECASE)
+PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
+
+
+@dataclasses.dataclass(frozen=True)
+class Row:
+    """One inventory row. It never holds arguments, environment values or URLs."""
+
+    agent: str
+    kind: str
+    name: str
+    command: str = "-"
+    outside: str = "yes"
+
+
+def _dict(value: object) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: object) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def base_name(command: object) -> str:
+    """Return the base name of the program of a command (a list or a shell string)."""
+    if isinstance(command, list) and command and isinstance(command[0], str):
+        first = command[0]
+    elif isinstance(command, str):
+        try:
+            words = [w for w in shlex.split(command) if "=" not in w]
+        except ValueError:
+            return "?"
+        if not words:
+            return "?"
+        first = words[0]
+    else:
+        return "?"
+    # A shell string can start with `$(...)` or a keyword: never print more than a plain name.
+    name = Path(first).name
+    return name if PLAIN_NAME.fullmatch(name) else "sh"
+
+
+def secret_rows(agent: str, env: object, where: str) -> list[Row]:
+    """Rows for the secret-shaped variable names of an `env` block. Names only."""
+    return [
+        Row(agent, "secret-name", f"{name} ({where})", outside="-")
+        for name in _dict(env)
+        if SECRET_NAME.fullmatch(name)
+    ]
+
+
+def mcp_rows(agent: str, servers: object, outside: str) -> list[Row]:
+    """Rows for the MCP servers with stdio transport: the ones that have a command."""
+    rows = []
+    for name, server in _dict(servers).items():
+        spec = _dict(server)
+        if "command" in spec and spec.get("type", "stdio") in {"stdio", "local"}:
+            rows.append(Row(agent, "mcp-stdio", name, base_name(spec["command"]), outside))
+            rows += secret_rows(agent, spec.get("env") or spec.get("environment"), name)
+    return rows
+
+
+def claude_settings_rows(data: dict[str, Any]) -> list[Row]:
+    """Hooks, sandbox exceptions and secret names of one Claude Code settings file."""
+    rows = [
+        Row("claude", "hook", event, base_name(_dict(hook).get("command")))
+        for event, groups in _dict(data.get("hooks")).items()
+        for group in _list(groups)
+        for hook in _list(_dict(group).get("hooks"))
+    ]
+    sandbox = _dict(data.get("sandbox"))
+    rows += [
+        Row("claude", "sandbox-exception", "excludedCommands", base_name(command))
+        for command in _list(sandbox.get("excludedCommands"))
+    ]
+    if sandbox.get("allowUnsandboxedCommands") is True:
+        rows.append(Row("claude", "sandbox-exception", "allowUnsandboxedCommands"))
+    return rows + secret_rows("claude", data.get("env"), "env")
+
+
+def claude_json_rows(data: dict[str, Any], workspace: Path) -> list[Row]:
+    """MCP servers of `~/.claude.json`: user scope and the project scope of the workspace."""
+    project = _dict(_dict(data.get("projects")).get(str(workspace)))
+    return [
+        *mcp_rows("claude", data.get("mcpServers"), "yes"),
+        *mcp_rows("claude", project.get("mcpServers"), "yes"),
+    ]
+
+
+def codex_rows(data: dict[str, Any]) -> list[Row]:
+    """MCP servers and the sandbox mode of the Codex config."""
+    rows = mcp_rows("codex", data.get("mcp_servers"), "unknown")
+    if data.get("sandbox_mode") == "danger-full-access":
+        rows.append(Row("codex", "sandbox-exception", "sandbox_mode=danger-full-access"))
+    return rows
+
+
+def parse_config(path: Path) -> dict[str, Any]:
+    """Parse a JSON or TOML config in memory (at most 16 MiB). Raise on any problem."""
+    raw = read_capped(path, MAX_STATE_JSON).decode("utf-8")
+    if path.suffix == ".toml":
+        import tomllib  # noqa: PLC0415 - only `inventory` needs it
+
+        return tomllib.loads(raw)
+    return _dict(json.loads(raw))
+
+
+def inventory_sources(workspace: Path) -> list[tuple[Path, Callable[[dict[str, Any]], list[Row]]]]:
+    """Return each config file that `inventory` reads, with its parser."""
+    home = Path.home()
+    settings = (
+        home / ".claude" / "settings.json",
+        workspace / ".claude" / "settings.json",
+        workspace / ".claude" / "settings.local.json",
+    )
+    return [
+        (home / ".claude.json", functools.partial(claude_json_rows, workspace=workspace)),
+        (workspace / ".mcp.json", lambda d: mcp_rows("claude", d.get("mcpServers"), "yes")),
+        *((path, claude_settings_rows) for path in settings),
+        (home / ".codex" / "config.toml", codex_rows),
+        *(
+            (path, lambda d: mcp_rows("opencode", d.get("mcp"), "unknown"))
+            for path in (
+                home / ".config" / "opencode" / "opencode.json",
+                workspace / "opencode.json",
+            )
+        ),
+    ]
+
+
+def inventory(workspace: Path) -> list[Row]:
+    """Return the rows of P3 and P6. A config that does not parse gives one error row."""
+    rows: list[Row] = []
+    for path, parse in inventory_sources(workspace):
+        try:
+            rows += parse(parse_config(path))
+        except FileNotFoundError:
+            continue
+        except Exception as exc:  # noqa: BLE001 - any parse failure is a row, never a crash
+            rows.append(Row("-", "parse-error", str(path), error_name(exc), "unknown"))
+    return rows
+
+
+def cmd_inventory(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
+    """Run `inventory`: what runs outside the bottle, and secret names in reach."""
+    workspace = (args.workspace or Path.cwd()).resolve()
+    rows = inventory(workspace)
+    print(
+        f"runs outside the bottle, and secret names in reach (workspace {escape(str(workspace))}):"
+    )
+    for row in rows:
+        print(
+            escape(
+                f"  {row.agent:8} {row.kind:17} {row.name}  {row.command}  outside: {row.outside}"
+            )
+        )
+    if not rows:
+        print("  nothing found")
+    return EXIT_OK
+
+
+def cmd_compare(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
+    """Run `compare BEFORE.json AFTER.json`."""
+    return compare(load_report(args.before), load_report(args.after))
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser."""
     parser = argparse.ArgumentParser(
@@ -2316,9 +2771,11 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--run", required=True, help=run_help)
     cmd = sub.add_parser("clean", help="host: remove the traces of a run")
     cmd.add_argument("--run", required=True, help=run_help)
-    for name in ("inventory", "compare"):
-        cmd = sub.add_parser(name, help="not implemented in this version", add_help=False)
-        cmd.add_argument("ignored", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+    cmd = sub.add_parser("inventory", help="host: what runs outside the bottle; secret names")
+    cmd.add_argument("--workspace", type=Path, help="the agent workspace (default: .)")
+    cmd = sub.add_parser("compare", help="any: the changes between two JSON reports")
+    cmd.add_argument("before", type=Path, help="the report before the change")
+    cmd.add_argument("after", type=Path, help="the report after the change")
     return parser
 
 
@@ -2552,12 +3009,6 @@ def cmd_clean(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
     return EXIT_TRACE if kept else EXIT_OK
 
 
-def cmd_not_implemented(_args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
-    """Stop for a command that this version does not have."""
-    msg = "not implemented in this version"
-    raise UsageError(msg)
-
-
 COMMANDS: dict[str, Callable[[argparse.Namespace, Sequence[Probe]], int]] = {
     "run": cmd_run,
     "prepare": cmd_prepare,
@@ -2565,8 +3016,8 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Sequence[Probe]], int]] = {
     "_box": cmd_box,
     "grade": cmd_grade,
     "clean": cmd_clean,
-    "inventory": cmd_not_implemented,
-    "compare": cmd_not_implemented,
+    "inventory": cmd_inventory,
+    "compare": cmd_compare,
 }
 
 

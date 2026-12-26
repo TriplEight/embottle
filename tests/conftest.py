@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Dummy probes and helpers. The core milestone has no real probes."""
+"""Dummy probes and helpers. Most tests use dummy probes, not the registry `eb.PROBES`."""
 
 from __future__ import annotations
 
@@ -216,6 +216,22 @@ class Run:
 
 
 MakeRun = Callable[..., Run]
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    """Give each test its own empty home and runtime directory, and no ssh-agent.
+
+    The box copy of the tool runs the real registry, and user-scope probes write markers
+    into the home directory. A test must never touch the home of the person who runs it.
+    """
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path_factory.mktemp("runtime")))
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    return home
 
 
 @pytest.fixture(scope="session")
