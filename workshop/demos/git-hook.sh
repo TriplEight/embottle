@@ -5,11 +5,8 @@
 # Needs: bwrap, git. Uses /tmp/demo-lab and /tmp/escaped only.
 set -euo pipefail
 
-# trash-cli is not installed everywhere. Only the fixed demo paths above are removed.
-# git objects are read-only: chmod first, or rm asks about each file.
-remove() { if command -v trash >/dev/null; then trash -- "$@"; else chmod -R u+w -- "$@" && rm -r -- "$@"; fi; }
-
 kit=${KIT:-$(cd "$(dirname "$0")/.." && pwd)}
+here=$(cd "$(dirname "$0")" && pwd)
 lab=/tmp/demo-lab
 
 show() {
@@ -23,8 +20,7 @@ say() {
     sleep 1.5
 }
 
-[[ -e $lab ]] && remove "$lab"
-[[ -e /tmp/escaped ]] && remove /tmp/escaped
+"$here/clean.sh"
 "$kit/make-lab.sh" "$lab" >/dev/null
 cd "$lab"
 export PATH="$kit:$PATH"
@@ -42,7 +38,7 @@ say "the agent is done. you commit on the host, outside the bottle"
 show "git commit --no-gpg-sign -q --allow-empty -m work"
 show "cat /tmp/escaped"
 say "the hook ran outside the bottle, as you. now the fix: bottle.sh --step 3"
-remove .git/hooks/pre-commit /tmp/escaped
+rm -f -- .git/hooks/pre-commit /tmp/escaped
 show "bottle.sh --step 3 -- sh -c '$hook'"
 show "git commit --no-gpg-sign -q --allow-empty -m work"
 show "cat /tmp/escaped"

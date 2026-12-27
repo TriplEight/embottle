@@ -10,10 +10,6 @@
 # Uses /tmp/demo-lab and /tmp/demo-npm only. All traffic stays on 127.0.0.1.
 set -euo pipefail
 
-# trash-cli is not installed everywhere. Only the fixed demo paths above are removed.
-# git objects are read-only: chmod first, or rm asks about each file.
-remove() { if command -v trash >/dev/null; then trash -- "$@"; else chmod -R u+w -- "$@" && rm -r -- "$@"; fi; }
-
 kit=${KIT:-$(cd "$(dirname "$0")/.." && pwd)}
 here=$(cd "$(dirname "$0")" && pwd)
 lab=/tmp/demo-lab
@@ -44,7 +40,16 @@ wait_port() {
     exit 1
 }
 
-for p in "$lab" "$out"; do [[ -e $p ]] && remove "$p"; done
+# Run 2 needs mitmdump. Stop now, before run 1, if it does not start.
+# shellcheck disable=SC2086 # MITMDUMP can be a command with arguments
+if ! $mitmdump --version >/dev/null 2>&1; then
+    echo "npm-secret: '$mitmdump' does not run. Install mitmproxy 12.3.2:" >&2
+    echo "  uv tool install mitmproxy==12.3.2" >&2
+    echo "  or: export MITMDUMP=\"uv tool run --from mitmproxy==12.3.2 mitmdump\"" >&2
+    exit 1
+fi
+
+"$here/clean.sh"
 mkdir -p "$out/pkg"
 "$kit/make-lab.sh" "$lab" >/dev/null
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
@@ -64,7 +69,10 @@ cd "$lab"
 export PATH="$kit:$PATH" npm_config_cache=$lab/.npm-cache npm_config_update_notifier=false
 wait_port 18080
 wait_port 18443
-reset_install() { remove node_modules package.json package-lock.json 2>/dev/null || true; }
+reset_install() {
+    rm -f -- package.json package-lock.json
+    if [[ -e node_modules ]]; then rm -r -- node_modules; fi
+}
 
 say "run 1: the real token is in the environment of the bottle"
 show "source .env && echo \${WORKSHOP_API_TOKEN:0:12}..."

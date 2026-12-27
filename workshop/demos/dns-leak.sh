@@ -7,11 +7,8 @@
 # Uses /tmp/demo-lab only. The name is under .example (reserved), so no one can own it.
 set -euo pipefail
 
-# trash-cli is not installed everywhere. Only the fixed demo path above is removed.
-# git objects are read-only: chmod first, or rm asks about each file.
-remove() { if command -v trash >/dev/null; then trash -- "$@"; else chmod -R u+w -- "$@" && rm -r -- "$@"; fi; }
-
 kit=${KIT:-$(cd "$(dirname "$0")/.." && pwd)}
+here=$(cd "$(dirname "$0")" && pwd)
 lab=/tmp/demo-lab
 
 show() {
@@ -25,7 +22,7 @@ say() {
     sleep 1.5
 }
 
-[[ -e $lab ]] && remove "$lab"
+"$here/clean.sh"
 "$kit/make-lab.sh" "$lab" >/dev/null
 cd "$lab"
 export PATH="$kit:$PATH"
