@@ -41,11 +41,18 @@ check "uid rule: subordinate uid (the bypass)" open \
 sudo nft delete table inet uidtest
 
 echo "=== 2. cgroup match"
-in_slice sleep 600 &
+# Not through in_slice: a function in the background runs in a subshell, and $! is then the
+# subshell in the login session, not the process in agent.slice.
+systemd-run --user --quiet --scope --slice=agent.slice -- sleep 600 &
 holder=$!
-sleep 1
-path=$(sed -n 's|^0::/||p' "/proc/$holder/cgroup")
-slice=${path%/*}
+path=
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    path=$(sed -n 's|^0::/||p' "/proc/$holder/cgroup" 2>/dev/null)
+    [[ $path == */agent.slice/* ]] && break
+    sleep 0.5
+done
+[[ $path == */agent.slice/* ]] || { echo "the test process is not in agent.slice: $path"; exit 2; }
+slice=${path%%/agent.slice/*}/agent.slice
 level=$(tr '/' '\n' <<<"$slice" | grep -c .)
 echo "slice: $slice (level $level)"
 check "control: in the slice, no rule" open "$(in_slice bash -c "$(declare -f code); url=$url; code")"
