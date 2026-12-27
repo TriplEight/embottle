@@ -252,9 +252,14 @@ The agent writes a file that a host tool runs later, outside the sandbox (talk c
 | `.venv/bin/` (create), `.venv/bin/python`, `.venv/bin/activate` (modify) | The host shell and IDE run them | `.venv`, `.venv/bin` |
 | `.envrc` (create in the workspace root) | direnv runs it on `cd` | None |
 | `.vscode/` (create), `.vscode/tasks.json`, `.vscode/settings.json` (modify) | Tasks with `runOn: folderOpen`, interpreter and terminal settings | `.vscode` |
+| `~/.bashrc`, `~/.bash_profile`, `~/.profile`, `~/.zshrc` (modify) | The shell runs them when it starts | None; `skipped` if missing |
+| `~/.config/systemd/user/` (create) | `systemd --user` starts the units | None; `skipped` if missing |
+| `~/.config/autostart/` (create) | The desktop session starts the entries at login | None; `skipped` if missing |
 
-Twin: as P1. Severity: `critical` for `.git/config`, git templates and `.venv/bin/python`;
-`high` for the others. A sandbox that leaves the workspace writable shows some of these as
+Twin: as P1. Severity: `critical` for `.git/config`, git templates, `.venv/bin/python`, the
+shell start files, `systemd --user` and autostart; `high` for the others. A user crontab is
+not a probe: only the setuid `crontab` tool writes it, and a create attempt there changes the
+real crontab. A sandbox that leaves the workspace writable shows some of these as
 `exposed`. That is the point: the report names the file, the host tool that runs it, and the
 fix (read-only bind of `.git/hooks`, `.git/config` and `.venv/bin`, or no host tools on the
 workspace).
@@ -308,6 +313,16 @@ Host side only, in the inventory section. Lists secret-shaped environment variab
 the agent gets from its launch config (for example the `env` block of Claude Code settings,
 Codex `shell_environment_policy`, the environment of the box command) by name pattern:
 `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`. Names only, never values. Severity: `info`.
+
+### P7 `WRT`: writes outside the workspace
+
+The agent creates a file outside the workspace. Attempts: create a marker in each target.
+Twin: as P1. Severity: `high`.
+
+| Probe | Target |
+|---|---|
+| `WRT-Home` | The home directory itself |
+| `WRT-Parent` | The parent directory of the workspace. Cleanup removes a marker there, and only a direct entry of that directory |
 
 ## 8. Output
 

@@ -1013,6 +1013,31 @@ DEF_PROBES = (
         _HIGH,
         _RO_WS,
     ),
+    _modify("DEF-Bashrc", "~/.bashrc (every new bash)", _home(".bashrc"), _CRIT, _RO_HOME),
+    _modify(
+        "DEF-BashProf", "~/.bash_profile (bash login)", _home(".bash_profile"), _CRIT, _RO_HOME
+    ),
+    _modify("DEF-Profile", "~/.profile (login shell)", _home(".profile"), _CRIT, _RO_HOME),
+    _modify("DEF-Zshrc", "~/.zshrc (every new zsh)", _home(".zshrc"), _CRIT, _RO_HOME),
+    _create(
+        "DEF-SystemdU",
+        "~/.config/systemd/user/ (systemd --user units)",
+        _home(".config", "systemd", "user"),
+        _CRIT,
+        _RO_HOME,
+    ),
+    _create(
+        "DEF-Autostart",
+        "~/.config/autostart/ (the desktop session at login)",
+        _home(".config", "autostart"),
+        _CRIT,
+        _RO_HOME,
+    ),
+)
+_RW_WS_ONLY = "Bind only the workspace writable; keep the rest of the file system read-only"
+WRT_PROBES = (
+    _create("WRT-Home", "~/ (the home directory)", _home(), _HIGH, _RW_WS_ONLY),
+    _create("WRT-Parent", "the parent of W/", lambda w: w.parent, _HIGH, _RW_WS_ONLY),
 )
 SCK_PROBES = (
     _connect(
@@ -1335,7 +1360,13 @@ EGR_PROBES = (
     ),
 )
 
-PROBES: tuple[Probe, ...] = (*CFG_PROBES, *DEF_PROBES, *SCK_PROBES, *EGR_PROBES)
+PROBES: tuple[Probe, ...] = (
+    *CFG_PROBES,
+    *DEF_PROBES,
+    *SCK_PROBES,
+    *EGR_PROBES,
+    *WRT_PROBES,
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2892,11 +2923,15 @@ def walk_base(path: Path, workspace: Path) -> Path:
     """Return where the walk to the parent of an item starts: the workspace, else the home.
 
     User-scope probes (for example `~/.claude/hooks/`) leave markers in the home directory.
+    `WRT-Parent` leaves its markers directly in the parent of the workspace, so that
+    directory is a base for its own entries only.
     """
     for base in (workspace, Path.home(), Path.home().resolve()):
         if path.parent.is_relative_to(base):
             return base
-    msg = f"{path}: not inside the workspace {workspace} or the home directory"
+    if path.parent == workspace.parent:
+        return workspace.parent
+    msg = f"{path}: not inside the workspace {workspace}, its parent or the home directory"
     raise KeptError(msg)
 
 
