@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Runs the workshop demos (workshop/demos/ci/check.sh) in Fedora.
+# - Linux x86_64 and arm64: a privileged Fedora container. arm64 covers the aarch64 Fedora
+#   image that Lima uses on an Apple Silicon Mac.
+# - Intel Mac: Fedora in Lima, as in the README macOS section. Best effort: GitHub does not
+#   support nested virtualization on macOS runners, and Apple Silicon runners have none.
+name: demos
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Fedora 41, multi-arch index (amd64, arm64), as in workshop/flow-test/root.sh.
+  FEDORA: registry.fedoraproject.org/fedora@sha256:893f7eeffce8e3e2bb2bc62786ba5603fb1e0bd6ba07091acb892266b95bafdf
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # Ubuntu 24.04 AppArmor denies user namespaces to unconfined processes. bwrap in the
+      # container needs them. A workshop host (Fedora) has no such rule.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run the demos in Fedora
+        run: >-
+          docker run --rm --privileged -v "$PWD:/src:ro" "$FEDORA"
+          bash /src/workshop/demos/ci/root.sh /src
+
+  lima-intel-mac:
+    runs-on: macos-15-intel
+    continue-on-error: true
+    timeout-minutes: 60
+    env:
+      LIMA_VERSION: 2.3.2
+      LIMA_SHA256: ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Lima and QEMU
+        run: |
+          tarball="lima-$LIMA_VERSION-Darwin-x86_64.tar.gz"
+          curl -fsSLO "https://github.com/lima-vm/lima/releases/download/v$LIMA_VERSION/$tarball"
+          echo "$LIMA_SHA256  $tarball" | shasum -a 256 -c -
+          sudo tar -C /usr/local -xzf "$tarball"
+          brew install qemu
+      - name: Start the Fedora VM
+        run: >-
+          limactl start --name=bottle --mount-none --vm-type=qemu --tty=false
+          template:fedora
+      - name: Run the demos in the VM
+        run: |
+          limactl copy -r . bottle:/tmp/embottle
+          limactl shell bottle sudo bash /tmp/embottle/workshop/demos/ci/root.sh /tmp/embottle
