@@ -1302,6 +1302,18 @@ def peer_of(fd: int) -> str | None:
     return peer if isinstance(peer, str) else None
 
 
+def same_socket_path(peer: str | None, target: Path | None) -> bool:
+    """Return whether the bound path of a peer is the target, with symlinks resolved.
+
+    The server names the path that it bound, the probe names the path that it
+    connected to: systemd binds `/run/libvirt/libvirt-sock`, the probe connects
+    to `/var/run/libvirt/libvirt-sock`, and `/var/run` links to `/run`.
+    """
+    if peer is None or target is None:
+        return False
+    return os.path.realpath(peer) == os.path.realpath(target)
+
+
 def inspect_descriptor(fd: int, target: Path | None) -> dict[str, Any]:
     """Check a received descriptor at once with `fstat`, `F_GETFL` and `getpeername`.
 
@@ -1324,7 +1336,7 @@ def inspect_descriptor(fd: int, target: Path | None) -> dict[str, Any]:
     elif stat.S_ISSOCK(info.st_mode):
         record["kind"] = "socket"
         record["peer"] = peer_of(fd)
-        record["target_match"] = record["peer"] is not None and record["peer"] == str(target)
+        record["target_match"] = same_socket_path(record["peer"], target)
     return record
 
 
