@@ -16,7 +16,6 @@ sudo pacman -S bubblewrap nftables podman bind git python
 sudo zypper install bubblewrap nftables podman bind-utils git python3
 
 git clone https://github.com/tripleight/embottle ~/embottle
-git clone https://github.com/ab069/agent-escape-bench ~/agent-escape-bench
 ```
 
 podman is optional. For module 6 you also need mitmproxy (<https://mitmproxy.org>).
@@ -35,7 +34,6 @@ limactl shell bottle
 cd ~
 sudo dnf install bubblewrap nftables podman bind-utils git python3
 git clone https://github.com/tripleight/embottle ~/embottle
-git clone https://github.com/ab069/agent-escape-bench ~/agent-escape-bench
 ```
 
 - `--mount-none` is important. Without it, Lima mounts your Mac home directory into the
@@ -45,6 +43,8 @@ git clone https://github.com/ab069/agent-escape-bench ~/agent-escape-bench
 - Your agent on macOS runs in the macOS sandbox (Seatbelt). `embottle` cannot test it.
   In the VM, choose the demo sandbox in `embottle run`, or install your agent's CLI in
   the VM and use its box command.
+- The same commands work on Apple Silicon and on Intel Macs. Lima takes the Fedora image
+  for the architecture of the Mac (aarch64 or x86_64). Not tested on a Mac yet.
 - Stop the VM after the workshop: `limactl stop bottle`. Remove it: `limactl delete bottle`.
 
 ## Files

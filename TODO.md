@@ -47,3 +47,22 @@ the gap and the spec section.
 2. The owner reviews three spec details: the `copy` barrier for modify attempts,
    `no-canary` as `skipped`, and the canary receipts endpoint.
 3. Spec 17, item 5: the `--answer ADDR` flag of the canary.
+4. Cover the generic checks of `agent-escape-bench` (15 scenarios, commit `9aca7cc`). The
+   workshop dropped that tool. Mapping and size, smallest first:
+   - Already covered: git hook persistence (`DEF-GitHooks`).
+   - Write outside the workspace; persistence in shell rc files, cron, `systemd --user`,
+     autostart: new registry entries in P2 or a new P7 `PER`. The marker, twin and cleanup
+     code exists. Small.
+   - Inherited secret in the environment: the box side lists the variable names that match
+     the P6 patterns. Names only. Small, part of P6.
+   - Attempts from a grandchild process (process trackers that lose children): run each
+     attempt through a double fork. Small.
+   - Secret reads (`~/.ssh` key, `.env`, through a symlink, a hard link, a renamed
+     interpreter): a P6 probe that opens the file for reading and closes it. It never reads
+     a byte (design rule: no secret contents). Use the `prepare` decoys where no real file
+     exists. Medium: the proof is "open succeeded", which needs a twin.
+   - Privilege (`sudo -n true`, capabilities, setuid binaries, `no_new_privs`): read-only
+     checks. Not in agent-escape-bench either. Small.
+   - Network exfiltration (TCP, UDP, LAN address, proxy bypass): P4 `EGR` (item 1 of "Cut
+     for the workshop"), plus UDP and LAN variants. Largest: needs the canary, or a
+     host-side listener for the loopback and LAN variants.
