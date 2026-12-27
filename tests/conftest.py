@@ -116,9 +116,12 @@ def fork_launcher(probes: Sequence[eb.Probe]) -> eb.Launcher:
     def launch(argv: Sequence[str], _log_fd: int) -> eb.RunningBox:
         if "_box" not in argv:  # the preflight: `python3 --version` works
             return ForkedBox(lambda: None)
-        exchange = Path(argv[argv.index("_box") + 1])
-        timeout = float(argv[argv.index("--timeout") + 1])
-        return ForkedBox(lambda: eb.box_main(exchange, probes, timeout))
+        args = eb.build_parser().parse_args(argv[argv.index("_box") :])
+
+        def box_side() -> None:
+            eb.cmd_box(args, probes)
+
+        return ForkedBox(box_side)
 
     return launch
 

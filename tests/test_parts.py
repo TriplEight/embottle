@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-CTX = eb.Context(workspace=None, nonce="n", canary=None, marker=None)  # type: ignore[arg-type]
+CTX = eb.Context(workspace=None, nonce="n", marker=None)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
