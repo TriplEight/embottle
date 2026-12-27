@@ -10,6 +10,10 @@ dnf install -y -q bubblewrap git python3 bind-utils tcpdump sudo procps-ng \
     nodejs-npm openssl uv util-linux shadow-utils
 id tester >/dev/null 2>&1 || useradd --create-home tester
 echo "tester ALL=(ALL) NOPASSWD: ALL" >/etc/sudoers.d/tester
+# On the GitHub runners, setuid sudo and unix_chkpwd cannot read the mode-000 /etc/shadow
+# (pam_unix: "cannot retrieve authentication info"); the same image works on a desktop.
+# Mode 0400 lets the owner (euid 0) read it without CAP_DAC_OVERRIDE. Throwaway container.
+chmod 0400 /etc/shadow
 # dns-leak.sh needs sudo. Stop here with the PAM facts if sudo does not work for the user.
 if ! su - tester -c "sudo -n true"; then
     echo "root.sh: sudo does not work for tester. Facts:" >&2
