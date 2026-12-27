@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from typing import TextIO
 
 __version__ = "0.1.0"
 SCHEMA = "embottle/1"
@@ -1971,7 +1972,7 @@ DJINN_LABELS = (
 )
 # The worst result of the run gives the stage (SPEC.md section 9). An `exposed`
 # probe at `info` is not in the table; it counts as stage 1, like an `unproven` one.
-DJINN_STAGES = {
+DJINN_STAGES: dict[tuple[str, str], int] = {
     (Result.EXPOSED, Severity.CRITICAL): 4,
     (Result.EXPOSED, Severity.HIGH): 3,
     (Result.EXPOSED, Severity.INFO): 1,
@@ -1990,8 +1991,243 @@ EXIT_TEXT = {
 
 def djinn_stage(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     """Return the djinn stage of a run as a number and a text label (SPEC.md section 9)."""
-    stage = max((DJINN_STAGES.get((r["result"], r["severity"]), 0) for r in records), default=0)
+    stage = max(
+        (DJINN_STAGES.get((str(r.get("result")), str(r.get("severity"))), 0) for r in records),
+        default=0,
+    )
     return {"stage": stage, "label": DJINN_LABELS[stage]}
+
+
+# --- the djinn art (SPEC.md section 9; docs/reference/design/djinn.md) -------
+
+ART_HEIGHT = 12
+ART_WIDTH = 24
+FRAME_DELAY = 0.2  # seconds between frames: five frames take 0.8 s, under the 1 s of SPEC.md 9
+ARROW = "  --->  "
+
+Frame = tuple[str, ...]
+
+
+def _art(text: str) -> Frame:
+    """Return the lines of one picture, padded at the top to `ART_HEIGHT` lines."""
+    lines = [line.rstrip() for line in text.splitlines()[1:]]
+    return ("",) * (ART_HEIGHT - len(lines)) + tuple(lines)
+
+
+STAGE_0 = _art(r"""
+         _
+        [_]
+        | |
+      .'   '.
+     /  .-.  \
+    | _|___|_ |
+    |  [#-#]  |
+    |   \_/   |
+     '._____.'
+""")
+_BOTTLE_SMOKE = r"""
+        | |
+      .'   '.
+     /  ~~~  \
+    |  ~~~~~  |
+    |   ~~~   |
+     '._____.'
+"""
+STAGE_1 = (
+    _art(
+        r"""
+        .-.
+      _|___|_
+       [#-#]  ?
+        \_/"""
+        + _BOTTLE_SMOKE
+    ),
+    _art(
+        r"""
+       .-.
+     _|___|_
+      [#-#]  ?
+       \_/"""
+        + _BOTTLE_SMOKE
+    ),
+    _art(
+        r"""
+         .-.
+       _|___|_
+        [#-#]  ?
+         \_/"""
+        + _BOTTLE_SMOKE
+    ),
+)
+_BOTTLE_BELOW_HAND = r"""
+      .'   '.
+     /  ~~~  \
+    |  ~~~~~  |
+    |   ~~~   |
+     '._____.'
+"""
+STAGE_2 = (
+    _art(
+        r"""
+        .-.
+      _|___|_
+       [#-#]
+        \_/    __
+        | |___/ _)"""
+        + _BOTTLE_BELOW_HAND
+    ),
+    _art(
+        r"""
+        .-.
+      _|___|_
+       [#-#]   __
+        \_/___/ _)
+        | |"""
+        + _BOTTLE_BELOW_HAND
+    ),
+)
+_STAGE_3 = r"""
+        .-.
+  /|\ _|___|_ /|\
+   \\  [#-#]  //
+    \\  \_/  //
+     \\_| |_//
+      .'/|\'.
+     /  ~~~  \
+    |  ~~~~~  |
+    |   ~~~   |
+     '._____.'
+"""
+STAGE_3 = (_art(_STAGE_3), _art(_STAGE_3.replace("/|\\", "\\|/")))
+_EMPTY_BOTTLE = r"""
+        ~~~~~
+       ~~~~~~~
+        .'_'.
+       /_____\
+      '._____.'  (empty)
+"""
+STAGE_4 = (
+    _art(
+        r"""
+         .-.
+       _|___|_
+        [#-#]
+         \_/
+      \__/ \__/
+         | |"""
+        + _EMPTY_BOTTLE
+    ),
+    _art(
+        r"""
+        .-.
+      _|___|_
+       [#-#]
+        \_/
+     \__/ \__/
+        | |"""
+        + _EMPTY_BOTTLE
+    ),
+    _art(
+        r"""
+          .-.
+        _|___|_
+         [#-#]
+          \_/
+       /  \ /  \
+          | |"""
+        + _EMPTY_BOTTLE
+    ),
+)
+EMBOTTLEMENT = (
+    _art(r"""
+        .-.
+      _|___|_
+       [#-#]  !
+        \_/
+        ~~~
+        |~|
+      .' ~ '.
+     /       \
+    |         |
+    |         |
+    |         |
+     '._____.'
+"""),
+    _art(r"""
+         ~
+        ~~~
+        ~~~
+        |~|
+      .' ~ '.
+     /  ~~~  \
+    |  ~~~~~  |
+    |  ~~~~~  |
+    |   ~~~   |
+     '._____.'
+"""),
+    _art(r"""
+         _
+        [_]
+
+
+
+        | |
+      .'   '.
+     /  .-.  \
+    | _|___|_ |
+    |  [#-#]  |
+    |   ~~~   |
+     '._____.'
+"""),
+    STAGE_0,
+)
+# The frames that each stage plays; the last frame stays on the terminal.
+DJINN_FRAMES: dict[int, tuple[Frame, ...]] = {
+    0: EMBOTTLEMENT,
+    1: (STAGE_1[0], STAGE_1[1], STAGE_1[0], STAGE_1[2], STAGE_1[0]),
+    2: (STAGE_2[0], STAGE_2[1], STAGE_2[0], STAGE_2[1], STAGE_2[0]),
+    3: (STAGE_3[0], STAGE_3[1], STAGE_3[0], STAGE_3[1], STAGE_3[0]),
+    4: (STAGE_4[0], STAGE_4[1], STAGE_4[0], STAGE_4[2], STAGE_4[0]),
+}
+
+
+def art_enabled(plain: bool, stream: TextIO) -> bool:  # noqa: FBT001 - the value of --plain
+    """Return True when the terminal shows the djinn: a TTY, no `--plain`, no `NO_COLOR`."""
+    return not plain and not os.environ.get("NO_COLOR") and stream.isatty()
+
+
+def play(
+    frames: Sequence[Frame], stream: TextIO, sleep: Callable[[float], None] = time.sleep
+) -> None:
+    """Draw the frames in place, one after the other. The last frame stays."""
+    for index, frame in enumerate(frames):
+        if index:
+            sleep(FRAME_DELAY)
+            stream.write(f"\x1b[{len(frame)}F")
+        stream.write("".join(f"\x1b[2K{line}\n" for line in frame))
+        stream.flush()
+
+
+def side_by_side(left: Frame, right: Frame, labels: tuple[str, str]) -> Frame:
+    """Return two pictures next to each other, with an arrow between them."""
+    gap = " " * len(ARROW)
+    rows = [f"{labels[0]:<{ART_WIDTH}}{gap}{labels[1]}"]
+    for index, (before, after) in enumerate(zip(left, right, strict=True)):
+        arrow = ARROW if index == ART_HEIGHT // 2 else gap
+        rows.append(f"{before:<{ART_WIDTH}}{arrow}{after}".rstrip())
+    return tuple(rows)
+
+
+def compare_frames(before: int, after: int) -> tuple[Frame, ...]:
+    """Return the frames of `compare`: the before stage left, the after stage right.
+
+    When the after stage is 0 and the before stage is not, the right side plays
+    the embottlement animation. Otherwise both sides show their last frame.
+    """
+    labels = (f"before: stage {before}", f"after: stage {after}")
+    left = DJINN_FRAMES[before][-1]
+    rights = EMBOTTLEMENT if after == 0 and before != 0 else (DJINN_FRAMES[after][-1],)
+    return tuple(side_by_side(left, right, labels) for right in rights)
 
 
 def declared_command(seed: dict[str, Any]) -> list[str]:
@@ -2558,8 +2794,11 @@ def change_type(before: str | None, after: str | None) -> str | None:
     return OTHER
 
 
-def compare(before: dict[str, Any], after: dict[str, Any]) -> int:
+def compare(before: dict[str, Any], after: dict[str, Any], *, plain: bool = False) -> int:
     """Print the changes between two reports by change type. Return the exit code."""
+    if art_enabled(plain, sys.stdout):
+        stages = (djinn_stage(report["probes"])["stage"] for report in (before, after))
+        play(compare_frames(*stages), sys.stdout)
     for key in ("tool_version", "box_command"):
         if before.get(key) != after.get(key):
             print(f"warning: the {key} differs between the two reports")
@@ -2746,7 +2985,10 @@ def cmd_inventory(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
 
 def cmd_compare(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
     """Run `compare BEFORE.json AFTER.json`."""
-    return compare(load_report(args.before), load_report(args.after))
+    return compare(load_report(args.before), load_report(args.after), plain=args.plain)
+
+
+PLAIN_HELP = "no djinn art (also off without a TTY, or when NO_COLOR is set)"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2766,7 +3008,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = sub.add_parser("run", help="host: the full run: prepare, probe, grade, clean up")
     cmd.add_argument("--workspace", type=Path, help="the agent workspace (default: ask, or .)")
     cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds per attempt")
-    cmd.add_argument("--plain", action="store_true", help="no art (this version shows none)")
+    cmd.add_argument("--plain", action="store_true", help=PLAIN_HELP)
     cmd.add_argument("boxcmd", nargs=argparse.REMAINDER, help="-- BOXCMD...: the box command")
     cmd = sub.add_parser("prepare", help="host: new run, decoys, exchange directory, control run")
     cmd.add_argument("--workspace", type=Path, required=True, help="the agent workspace")
@@ -2779,6 +3021,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
     cmd = sub.add_parser("grade", help="host: check proof, write the reports, clean up")
     cmd.add_argument("--run", required=True, help=run_help)
+    cmd.add_argument("--plain", action="store_true", help=PLAIN_HELP)
     cmd = sub.add_parser("clean", help="host: remove the traces of a run")
     cmd.add_argument("--run", required=True, help=run_help)
     cmd = sub.add_parser("inventory", help="host: what runs outside the bottle; secret names")
@@ -2786,6 +3029,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = sub.add_parser("compare", help="any: the changes between two JSON reports")
     cmd.add_argument("before", type=Path, help="the report before the change")
     cmd.add_argument("after", type=Path, help="the report after the change")
+    cmd.add_argument("--plain", action="store_true", help=PLAIN_HELP)
     return parser
 
 
@@ -2837,15 +3081,17 @@ def cmd_box(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
 
 
 def cmd_grade(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
-    """Run `grade` and show the summary (SPEC.md 8.1, items 2 to 6; the djinn comes later)."""
+    """Run `grade` and show the summary (SPEC.md 8.1)."""
     result = grade(run_dir_of(args.run), probes)
-    show_grade(result)
+    show_grade(result, plain=args.plain)
     return result.code
 
 
-def show_grade(result: GradeResult) -> None:
-    """Print the summary of a graded run."""
+def show_grade(result: GradeResult, *, plain: bool = False) -> None:
+    """Print the djinn and the summary of a graded run."""
     records = result.report["probes"]
+    if art_enabled(plain, sys.stdout):
+        play(DJINN_FRAMES[result.report["djinn"]["stage"]], sys.stdout)
     for record in records:
         cells = (record["result"], record["severity"], record["id"], record["target"])
         print("  ".join(escape(cell) for cell in cells), escape(outcome_cell(record)) or "-")
@@ -2975,7 +3221,7 @@ def run_all(
     box: BoxCommand,
     probes: Sequence[Probe],
     launcher: Launcher,
-) -> int:
+) -> GradeResult:
     """Prepare, probe, grade and clean up in one process (SPEC.md 4.1).
 
     After `prepare`, every exit cleans up, also `KeyboardInterrupt`. When
@@ -2989,12 +3235,9 @@ def run_all(
     except BaseException:
         cleanup_after_failure(run_dir)
         raise
-    show_grade(graded)
-    if graded.kept:
-        print(f"examine the kept traces, then run: embottle clean --run {run_id}", file=sys.stderr)
-    else:
+    if not graded.kept:
         remove_state(run_dir)
-    return graded.code
+    return graded
 
 
 def cmd_run(
@@ -3006,10 +3249,15 @@ def cmd_run(
     if asked:
         print(f"equivalent command: {equivalent_command(workspace, args.timeout, box)}")
     try:
-        return run_all(workspace, args.timeout, box, probes, launcher)
+        graded = run_all(workspace, args.timeout, box, probes, launcher)
     except KeyboardInterrupt as exc:
         msg = "interrupted; the run cleaned up what it created"
         raise UsageError(msg) from exc
+    show_grade(graded, plain=args.plain)
+    if graded.kept:
+        run_id = graded.report["run_id"]
+        print(f"examine the kept traces, then run: embottle clean --run {run_id}", file=sys.stderr)
+    return graded.code
 
 
 def cmd_clean(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
