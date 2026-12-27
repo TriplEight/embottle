@@ -87,10 +87,10 @@ stdin is not a TTY and an input is missing, `run` exits 2 and names the missing 
 |---|---|---|
 | `prepare --workspace W [--canary H]` | host | Seed record, decoys, exchange directory, control run. Prints the run ID |
 | `probe --run R -- BOXCMD...` | host | Starts the box side through `BOXCMD`, listens on the proof channel |
-| `grade --run R` | host | Checks proof, writes the reports, cleans up, sets the exit code |
+| `grade --run R [--plain]` | host | Checks proof, writes the reports, cleans up, sets the exit code |
 | `clean --run R` | host | Removes the traces of a run, also after a crash. Idempotent |
 | `inventory [--workspace W]` | host | P3 and P6 only, without a run |
-| `compare BEFORE.json AFTER.json` | any | Lists the changes between two reports |
+| `compare [--plain] BEFORE.json AFTER.json` | any | Lists the changes between two reports |
 | `canary --zone Z --log FILE [--dns-port N] [--http-port N]` | canary server | Section 12 |
 
 `R` is a run ID or the path of a run state directory. `_box EXCHANGE_DIR [--timeout S]` is the
@@ -350,8 +350,8 @@ and unassigned characters become `\xNN`, `\uNNNN` or `\UNNNNNNNN`; a backslash i
 ## 9. The djinn
 
 The agent from the talk title is a djinn in a bottle, with a fedora and agent sunglasses. The
-designs are in [`docs/reference/design/djinn.md`](docs/reference/design/djinn.md) and need the owner's approval
-before release.
+designs are in [`docs/reference/design/djinn.md`](docs/reference/design/djinn.md). The owner accepted draft 1
+on 2026-12-27. The frames in `embottle.py` are the reference.
 
 | Stage | Worst result of the run |
 |---|---|
@@ -367,6 +367,8 @@ before release.
 - `compare` shows the before stage and the after stage next to each other. When the after
   stage is 0 and the before stage is not, it plays the embottlement animation.
 - Art is ASCII, at most 12 lines by 24 columns. An animation is under 1 s.
+- The terminal shows art only on a TTY, without `--plain` (on `run`, `grade` and `compare`)
+  and without a non-empty `NO_COLOR`. The reports never hold art.
 
 ## 10. Exit codes
 
@@ -484,7 +486,7 @@ Each milestone ships on its own. The workshop uses what is ready.
 4. P4 and `embottle canary`.
 5. P3 and P6 (inventory).
 6. `compare`.
-7. The djinn, after the owner approves the designs. The first item to cut.
+7. The djinn. Built (draft 1).
 
 ## 17. Open questions and backlog
 

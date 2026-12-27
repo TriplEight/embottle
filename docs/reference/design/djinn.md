@@ -1,4 +1,15 @@
-# Djinn stages: draft 1 (to be confirmed)
+# Djinn stages: draft 1 (accepted 2026-12-27)
+
+The owner accepted draft 1 on 2026-12-27. `embottle.py` holds the built frames
+(`DJINN_FRAMES`, `EMBOTTLEMENT`); they are the reference. They differ from the drafts below in
+three points:
+
+- Stage 4 is one column further left, so that the line with `(empty)` fits in 24 columns.
+  Its torso `| |` turns with the head. The hands open as `/  \ /  \`.
+- The embottlement frames use the bottle of stage 0 in each frame, so that the frames draw
+  over each other in place. Frame 4 is the stage 0 picture.
+- Each frame is padded at the top to 12 lines. A frame shows for 200 ms; an animation has at
+  most five frames (0.8 s).
 
 The djinn is the agent from the talk title: fedora, agent sunglasses `[#-#]`. Original design;
 no likeness of a film character. Stage 4 uses only the pose idea "looks around, lost".
