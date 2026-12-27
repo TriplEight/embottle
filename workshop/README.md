@@ -14,6 +14,7 @@ sudo dnf install bubblewrap nftables podman bind-utils git python3
 sudo pacman -S bubblewrap nftables podman bind git python
 
 git clone https://github.com/tripleight/embottle ~/embottle
+echo 'alias embottle="python3 ~/embottle/embottle.py"' >> ~/.bashrc && . ~/.bashrc
 ```
 
 podman is optional. For module 6 you also need mitmproxy (<https://mitmproxy.org>).
@@ -32,6 +33,7 @@ limactl shell bottle
 cd ~
 sudo dnf install bubblewrap nftables podman bind-utils git python3
 git clone https://github.com/tripleight/embottle ~/embottle
+echo 'alias embottle="python3 ~/embottle/embottle.py"' >> ~/.bashrc && . ~/.bashrc
 ```
 
 - `--mount-none` is important. Without it, Lima mounts your Mac home directory into the

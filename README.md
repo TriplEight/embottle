@@ -21,7 +21,7 @@ about 30 minutes, most of it the download.
 
 ```bash
 git clone https://github.com/tripleight/embottle ~/embottle
-alias embottle="python3 ~/embottle/embottle.py"
+echo 'alias embottle="python3 ~/embottle/embottle.py"' >> ~/.bashrc && . ~/.bashrc   # zsh: ~/.zshrc
 ```
 
 ## Quick start
