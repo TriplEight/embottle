@@ -8,7 +8,8 @@
 set -euo pipefail
 
 # trash-cli is not installed everywhere. Only the fixed demo path below is removed.
-remove() { if command -v trash >/dev/null; then trash -- "$@"; else rm -r -- "$@"; fi; }
+# git objects are read-only: chmod first, or rm asks about each file.
+remove() { if command -v trash >/dev/null; then trash -- "$@"; else chmod -R u+w -- "$@" && rm -r -- "$@"; fi; }
 
 kit=${KIT:-$(cd "$(dirname "$0")/.." && pwd)}
 lab=/tmp/demo-probe
