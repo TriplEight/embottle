@@ -20,6 +20,9 @@ script yourself after the workshop. Linux only (on a Mac, run them in the VM, se
   `uv tool install mitmproxy==12.3.2`, or set
   `MITMDUMP="uv tool run --from mitmproxy==12.3.2 mitmdump"`. mitmproxy needs Python 3.12
   or later; `uv` downloads one if necessary.
+- `npm-secret.sh` passes `--allow-scripts=left-pad-pro`. New npm versions block the install
+  scripts of dependencies by default; the flag allows this one package, as an agent does when
+  it "fixes" a blocked install. Older npm versions run the script anyway and ignore the flag.
 - To play a recording: `asciinema` (Linux and macOS). Space pauses, `Ctrl-C` quits.
 
 ## What the scripts touch
