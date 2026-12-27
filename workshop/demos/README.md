@@ -25,6 +25,17 @@ script yourself after the workshop. Linux only (on a Mac, run them in the VM, se
   it "fixes" a blocked install. Older npm versions run the script anyway and ignore the flag.
 - To play a recording: `asciinema` (Linux and macOS). Space pauses, `Ctrl-C` quits.
 
+## CI
+
+`.github/workflows/demos.yml` runs each demo and checks its output with
+`workshop/demos/ci/check.sh`, in a Fedora container on Linux x86_64 and arm64. CI has no
+macOS job; the Lima path (`../../README.md`, macOS section) is tested by hand. Run the same check on your machine, in a privileged Fedora container:
+
+```bash
+podman run --rm --privileged -v "$PWD:/src:ro,Z" registry.fedoraproject.org/fedora:41 \
+    bash /src/workshop/demos/ci/root.sh /src
+```
+
 ## What the scripts touch
 
 - `/tmp/demo-lab` and `/tmp/demo-probe` (new practice projects from `make-lab.sh`),

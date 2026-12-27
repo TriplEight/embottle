@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Runs the workshop demos (workshop/demos/ci/check.sh) in Fedora.
+# - Linux x86_64 and arm64: a privileged Fedora container. arm64 covers the aarch64 Fedora
+#   image that Lima uses on an Apple Silicon Mac.
+# No macOS job: Apple Silicon runners have no nested virtualization, and on Intel runners
+# Homebrew builds QEMU from source (no bottles), which takes longer than a CI job should.
+# The Lima path is tested by hand.
+name: demos
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demos-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Fedora 41, multi-arch index (amd64, arm64), as in workshop/flow-test/root.sh.
+  FEDORA: registry.fedoraproject.org/fedora@sha256:893f7eeffce8e3e2bb2bc62786ba5603fb1e0bd6ba07091acb892266b95bafdf
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # Ubuntu 24.04 AppArmor denies user namespaces to unconfined processes. bwrap in the
+      # container needs them. A workshop host (Fedora) has no such rule.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Rootless podman, as in the local test. In rootful Docker, sudo in the container
+      # fails in the PAM account step (pam_unix), and dns-leak.sh needs sudo.
+      - name: Install podman
+        run: command -v podman || { sudo apt-get update -q && sudo apt-get install -y -q podman; }
+      - name: Run the demos in Fedora
+        run: >-
+          podman run --rm --privileged -v "$PWD:/src:ro" "$FEDORA"
+          bash /src/workshop/demos/ci/root.sh /src
