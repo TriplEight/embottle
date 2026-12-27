@@ -8,16 +8,21 @@ Embottlement: the act of putting something into a bottle.
 and proves each answer on the host side. It belongs to the talk and workshop "Agent in a
 Bottle" (40C3, Critical Decentralisation Cluster).
 
-## Status
+## Install
 
-- [`SPEC.md`](SPEC.md) is the MVP spec, version 2 (redesign of 2026-12-24).
-- Built: `run`, `prepare`, `probe`, `grade`, `clean`, `compare` and `inventory`; the result
-  model (`exposed`, `contained`, `unproven`, `skipped`, with reason codes), the proof channel
-  and the reports. The record of the core build is in
-  [`docs/done/feature-core.md`](docs/done/feature-core.md).
-- Probes: P1 `CFG` (agent configuration), P2 `DEF` (deferred-execution traps), P5 `SCK`
-  (admin sockets). `inventory` covers P3 (runs outside the bottle) and part of P6 (secret
-  names). Not built yet: P4 `EGR` (needs the canary), the djinn. See [`TODO.md`](TODO.md).
+`embottle` is one Python file with the standard library only. There is nothing to build.
+It needs Linux, Python 3.11 or later, and bubblewrap. The workshop also needs kernel 6.2
+or later (Landlock ABI 3), nftables, `dig`, `git`, and on Debian or Ubuntu `uidmap`;
+podman is optional. The package lines for Debian, Fedora and Arch are in
+[`workshop/README.md`](workshop/README.md). On macOS, use a Fedora VM with Lima (same
+file, section "macOS"). On Linux, a Fedora VM (for example in GNOME Boxes) is optional but
+safer: the workshop loads firewall rules and runs probes without a bottle. A new VM takes
+about 30 minutes, most of it the download.
+
+```bash
+git clone https://github.com/tripleight/embottle ~/embottle
+echo 'alias embottle="python3 ~/embottle/embottle.py"' >> ~/.bashrc && . ~/.bashrc   # zsh: ~/.zshrc
+```
 
 ## Quick start
 
