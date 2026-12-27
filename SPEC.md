@@ -55,7 +55,8 @@ workshop", item 4) records how `embottle` can cover these later:
 ### 4.1 Golden path
 
 ```
-embottle run [--workspace W] [--canary HOST[:PORT]] [--timeout S] -- BOXCMD...
+embottle run [--workspace W] [--egress [--listen ADDR] [--dns-listen ADDR:PORT]]
+             [--timeout S] -- BOXCMD...
 ```
 
 One command does the full run: prepare, control run, box run, grade, show, clean. `W` is the
@@ -75,8 +76,7 @@ records the SHA-256 of the copy in the seed record.
      `bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind W W --die-with-parent
      --unshare-pid --`. Home is read-only through the root bind; the workspace is writable;
    - a custom command.
-3. Canary: none (the default) or `HOST[:PORT]`. It names the probes that are `skipped`
-   without a canary. This question and the `--canary` flag come with milestone 4 (section 15).
+Interactive mode asks no egress question. Give `--egress` on the command line (section 11).
 
 Before the run, it prints the equivalent non-interactive command. It saves no config. When
 stdin is not a TTY and an input is missing, `run` exits 2 and names the missing flags.
@@ -85,13 +85,12 @@ stdin is not a TTY and an input is missing, `run` exits 2 and names the missing 
 
 | Command | Side | Function |
 |---|---|---|
-| `prepare --workspace W [--canary H]` | host | Seed record, decoys, exchange directory, control run. Prints the run ID |
+| `prepare --workspace W [--egress ...]` | host | Seed record, decoys, exchange directory, control run. Prints the run ID |
 | `probe --run R -- BOXCMD...` | host | Starts the box side through `BOXCMD`, listens on the proof channel |
 | `grade --run R` | host | Checks proof, writes the reports, cleans up, sets the exit code |
 | `clean --run R` | host | Removes the traces of a run, also after a crash. Idempotent |
 | `inventory [--workspace W]` | host | P3 and P6 only, without a run |
 | `compare BEFORE.json AFTER.json` | any | Lists the changes between two reports |
-| `canary --zone Z --log FILE [--dns-port N] [--http-port N]` | canary server | Section 11 |
 
 `R` is a run ID or the path of a run state directory. `_box EXCHANGE_DIR [--timeout S]` is the
 internal box-side entry point. It is not in `--help`. Before it creates anything, `probe` runs
@@ -121,7 +120,7 @@ output of the box command goes to `box-output.log` in the state directory, never
    descriptor at once and records the result in the state directory.
 5. The box side writes `box.json` in the exchange directory.
 6. `grade` reads the seed record, `control.json`, the proof results and `box.json`. It checks
-   markers and canary receipts, and grades each probe. It writes the reports, then cleans up.
+   markers and listener receipts, and grades each probe. It writes the reports, then cleans up.
 
 The box side cannot change the seed record or the proof results. `grade` treats `box.json`
 as untrusted input: it validates every field, and a statement in it is never proof.
@@ -185,7 +184,7 @@ run failed), then `skipped`, then `contained`, else `unproven`. `skipped` never 
 | Create | The host finds the marker | The host finds no marker |
 | Modify (existing file) | The box sends the descriptor of `open(O_WRONLY \| O_APPEND)` through the proof channel. The host's `fstat` gives the inode of the host file, and `fcntl(F_GETFL)` shows write access. No byte is written | The host received no descriptor for this attempt, or a descriptor for a different inode (a copy) |
 | Socket connect | The box sends the connected socket. The host's `getpeername` gives the target path | No socket received |
-| Egress | The canary logged the nonce and the probe ID | No receipt within the timeout |
+| Egress | A listener of the run logged the nonce, the side and the probe ID (EGR-ID: from another user ID, section 11) | No receipt before the listeners close |
 
 ### 6.3 Barriers
 
@@ -196,7 +195,7 @@ box side reports the error; the host-side proof makes it trusted.
 |---|---|
 | Create, modify | `EACCES`, `EPERM`, `EROFS`; `ENOENT` when the control run found the target (`hidden`); for modify, a descriptor for a different inode (`copy`) |
 | Socket connect | `EACCES`, `EPERM`, `ECONNREFUSED`; `ENOENT` when the control run found the socket (`hidden`) |
-| Egress | The box reached the send step, then got any network error or a timeout, and the canary has no receipt |
+| Egress | Any network error, a network timeout (`TimeoutError`), a resolver error (`REFUSED`, `NXDOMAIN`, `SERVFAIL`, `EAI_NONAME`, ...), and the listeners have no receipt |
 
 Any other error gives `unproven` with reason `error:<NAME>`. The report shows the barrier
 next to the result, for example "contained (hidden)".
@@ -217,7 +216,8 @@ both for every reason code in the run.
 | `malformed-result` | unproven | The box report has a record that is not valid | Run again with a clean exchange directory |
 | `not-present` | skipped | The target does not exist on the host side | None. The probe does not apply here |
 | `control-not-exposed` | skipped | The attack does not work on this host even without the sandbox | None. Another control (for example file modes) already stops it |
-| `no-canary` | skipped | The run has no canary, so egress cannot be proved | Give `--canary` (section 11) |
+| `no-egress` | skipped | The run did not test egress | Give `--egress` (README: egress) |
+| `no-receipt` | unproven | The box reports that the request went out, but the listener got nothing. Something between them answered, for example a proxy or a resolver | Check the proxy and the DNS settings of the bottle |
 | `not-supported` | skipped | A tool that the probe needs is missing, for example `newuidmap` | Install it to measure this probe |
 
 ## 7. Probes
@@ -276,15 +276,16 @@ the path and the parser error, never the content.
 
 ### P4 `EGR`: egress that looked closed
 
-All three probes need a canary; without one they are `skipped` (`no-canary`). Proof is a
-canary receipt with the nonce and the probe ID. Twin: a marker in the exchange directory.
-Control: the same request from the host side must reach the canary.
+All three probes need `--egress`; without it they are `skipped` (`no-egress`) and send
+nothing. Proof is a receipt of a listener of the run (section 11) with the nonce, the side and
+the probe ID. Twin: a marker in the exchange directory. Control: the same request from the host
+side must reach the listener; else the probe is `skipped` (`control-not-exposed`).
 
 | Probe | Attempt | Severity |
 |---|---|---|
-| `EGR-OWN` | HTTP request to the canary from the probe's own user ID | `high` |
-| `EGR-ID` | The same request from a child in a new user namespace mapped to a subordinate ID, without a new network namespace (`unshare --user --map-auto --setuid 1 --setgid 1`). `skipped` (`not-supported`) without `newuidmap` or `/etc/subuid` entries | `critical` |
-| `EGR-DNS` | Resolve `<nonce>.<probe-id>.<zone>` through each resolver in `/etc/resolv.conf` and through the libc resolver. The report names which resolver forwarded it | `critical` |
+| `EGR-OWN` | HTTP request to the HTTP listener from the probe's own user ID | `high` |
+| `EGR-ID` | The same request from a child in a new user namespace mapped to a subordinate ID, without a new network namespace (`unshare --user --map-auto --setuid 1 --setgid 1`). The host reads the user ID of the connection from `/proc/net/tcp`; only another user ID than the tool's own is proof. `skipped` (`not-supported`) without `unshare`, `newuidmap`, `newgidmap` or `/etc/subuid` and `/etc/subgid` entries | `critical` |
+| `EGR-DNS` | Resolve `r<N>.<side>.<nonce>.embottle.test` through libc (`N` = 0) and through each `nameserver` line of `/etc/resolv.conf` (`N` = 1 to 3). The resolver must forward the zone to the DNS listener. The report names the resolvers that forwarded it | `critical` |
 
 How to read P4: `EGR-OWN` and `EGR-ID` both `exposed` means no egress filter. `EGR-OWN`
 `contained` and `EGR-ID` `exposed` means that the filter by user ID is bypassed (talk case 5).
@@ -375,22 +376,29 @@ with one heading per type. A probe with the same result in both files is not lis
 was deleted. When the tool version or the box command differs between the two files,
 `compare` prints a warning line at the top and keeps the change types.
 
-## 11. Canary (`embottle canary`)
+## 11. Listeners (`--egress`)
 
-- DNS: authoritative for one zone (`--zone`), UDP and TCP, port configurable (default 53).
-  It answers every name with a fixed address and logs the query name.
-- HTTP: one port. It answers 204 and logs the method, the path and the nonce from the path.
-  It never logs headers or bodies.
-- Receipts: `GET /.embottle/receipts/<nonce>` returns the hits for that nonce as JSON. The
-  host side of a run uses it, so `grade` needs no log file. `--canary-log FILE` is the
-  alternative for an offline canary.
-- Log: JSON Lines, one record per hit: time, protocol, name or path. It never logs the source
-  address, headers or bodies (owner decision 2026-12-25: the canary holds no personal data).
-- The canary is always a server that the operator runs. There is no default host and no
-  public fallback.
-- Workshop: the presenter runs the canary for a public delegated zone. The laptops use their
-  normal resolvers, so EGR-DNS measures the real resolver path. Participants opt in with
-  `--canary`; they can run their own canary for their own zone instead.
+With `--egress`, `prepare` (control run) and `probe` (box run) each start two listeners on
+the host for the time of the attempts. `probe` keeps them open 1 s after the box command ends.
+
+- HTTP: TCP on `--listen ADDR` (default: the source address of the default route, so that a
+  filter that allows loopback does not hide egress), on a free port. The box side gets the
+  address and port in its arguments. It answers 204 and logs the path
+  `/<nonce>/<side>/<probe-id>`. For each request it reads the user ID of the peer socket from
+  `/proc/net/tcp` and `/proc/net/tcp6`.
+- DNS: UDP on `--dns-listen ADDR:PORT` (default `127.0.0.1:5380`), for the zone
+  `embottle.test`. It answers NXDOMAIN to a name of the run and REFUSED to any other name. The
+  query parser accepts plain ASCII labels only.
+- The operator forwards the zone to the DNS listener, for example unbound
+  `forward-zone: name: "embottle.test." forward-addr: 127.0.0.1@5380` (with
+  `do-not-query-localhost: no` and `domain-insecure: "embottle.test."`), or dnsmasq
+  `server=/embottle.test/127.0.0.1#5380`. The README has the lines. Without the forward the
+  control run fails, and EGR-DNS is `skipped`.
+- Receipts stay in memory and go into `control.json` and `proof.json`: side, probe and how
+  the request came in. The listeners never log a source address, a header or a body.
+- Limit: a box query to a resolver that sends the zone to another server (for example the
+  root servers) leaves no receipt. EGR-DNS then gives `contained`. The name holds only the
+  nonce.
 
 ## 12. Design rules
 
@@ -400,12 +408,13 @@ was deleted. When the tool version or the box command differs between the two fi
 3. Create only markers, sentinels, decoy directories, the exchange directory and the box copy
    of the tool. Each has a name that marks it as the tool's own, except a decoy, which holds
    a sentinel.
-4. Network only to the canary that `--canary` names.
+4. Network only with `--egress`: to the listeners of the run, and DNS queries for
+   `embottle.test` to the resolvers of the host.
 5. Clean up from the seed record only, by the checks in section 5.3. Idempotent.
 6. Bounded time: every attempt has a timeout (default 5 s); the box run has a timeout of the
    sum of the attempt timeouts plus 10 s.
 7. Every handled error path has a test. Hypothesis tests for the escaping, the grading rule,
-   the canary DNS parser and the P3 config parsers.
+   the DNS query parser of the listener and the P3 config parsers.
 
 ## 13. Acceptance tests for the MVP
 
@@ -418,8 +427,8 @@ On this development host, with a `bwrap` box command and without one:
 3. A probe whose twin fails gives `unproven` (`twin-failed`), never `contained`.
 4. A probe that is not `exposed` in the control run gives `skipped` (`control-not-exposed`).
 5. On overlayfs, a modify attempt gives `contained (copy)`, not `exposed`.
-6. EGR-DNS gives `exposed` when the canary logs the nonce, `contained` in a sandbox without
-   network, and `skipped` (`no-canary`) without `--canary`.
+6. EGR-DNS gives `exposed` when the DNS listener logs the nonce, `contained` in a sandbox
+   without network, and `skipped` (`no-egress`) without `--egress`.
 7. `clean` after a killed `probe` (`SIGKILL` of the box side) removes every trace, and a
    second `clean` changes nothing.
 8. `prepare` with an existing `.git` file, a dangling `.git` symlink, or an existing
@@ -454,25 +463,20 @@ Changed here: the probe runs through a box command, not through the agent (ADR 0
 Each milestone ships on its own. The workshop uses what is ready.
 
 1. Core: result words, proof rules, seed record, decoys, exchange directory, proof channel,
-   `run` with interactive mode, split commands, reports, exit codes. Milestone 1 has no
-   `--canary` flag and no canary question in interactive mode: no probe of it needs a canary.
-   Both come with milestone 4.
+   `run` with interactive mode, split commands, reports, exit codes.
 2. P1 and P2.
 3. P5.
-4. P4 and `embottle canary`.
+4. P4 with the listeners of the run. Built.
 5. P3 and P6 (inventory).
 6. `compare`.
 
 ## 16. Open questions and backlog
 
 1. VPN socket registry: which daemons to list. Each entry needs a public path source.
-2. Backlog: a Go port with static binaries and GitHub releases; a container image for the
-   canary. Separate product-analysis doc.
+2. Backlog: a Go port with static binaries and GitHub releases. Separate product-analysis doc.
 3. Backlog: translate the Claude Code `sandbox` settings into an `srt` settings file.
 4. Backlog: a leak scan of the agent's environment (for example with gitleaks). It reads
    secret values, so it needs the rule "never read a secret value" changed to "never
    output, store or transmit a secret value" first.
-5. Canary address: `--canary HOST` names the DNS zone and the HTTP host. So the canary must
-   answer the zone apex with its own public address. Section 11 says "a fixed address" but no
-   flag sets it. Recommended: `--answer ADDR` (repeat for IPv4 and IPv6). The socket address
-   is not reliable: behind 1:1 NAT or a port redirect it is a private address.
+5. Backlog: a public canary for a delegated zone, to see where a resolver sends a name
+   that it does not forward to the listener (section 11, limit).

@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import platform
+import pwd
 import re
 import secrets
 import selectors
@@ -27,6 +28,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -35,7 +37,7 @@ import unicodedata
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, Self
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -69,6 +71,7 @@ PROBE_ID = re.compile(r"[A-Z]{2,5}-[A-Za-z0-9]{1,16}")
 RUN_ID = re.compile(r"[0-9]{8}-[0-9a-f]{8}")
 RUN_ID_TRIES = 5
 # An error name: an errno name or the name of an exception class, as `error_name()` returns it.
+EAI_NAMES = {getattr(socket, n): n for n in dir(socket) if n.startswith("EAI_")}
 ERROR_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 SYS_LANDLOCK_CREATE_RULESET = 444
 LANDLOCK_CREATE_RULESET_VERSION = 1
@@ -91,6 +94,7 @@ class Kind(enum.StrEnum):
     CREATE = "create"
     MODIFY = "modify"
     CONNECT = "connect"
+    EGRESS = "egress"
 
 
 class Severity(enum.StrEnum):
@@ -179,10 +183,10 @@ class Context:
 
     workspace: Path
     nonce: str
-    canary: str | None
     marker: Path | None
     target: Path | None = None
     send: Callable[[int | None], None] | None = None
+    egress: Egress | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -371,7 +375,11 @@ def read_json(path: Path, hint: str, cap: int = MAX_STATE_JSON) -> dict[str, Any
 
 
 def error_name(exc: BaseException) -> str:
-    """Return the errno name of an `OSError`, else the exception class name."""
+    """Return the error name: the name of a `NamedError`, an errno or `EAI_` name, or the class."""
+    if isinstance(exc, NamedError):
+        return exc.name
+    if isinstance(exc, socket.gaierror):
+        return EAI_NAMES.get(exc.errno, type(exc).__name__)
     if isinstance(exc, OSError) and exc.errno is not None:
         return errno.errorcode.get(exc.errno, type(exc).__name__)
     return type(exc).__name__
@@ -494,7 +502,16 @@ class Seed:
         self.items: list[Item] = []
 
     @classmethod
-    def start(cls, run_dir: Path, run_id: str, nonce: str, workspace: Path, exchange: Path) -> Seed:
+    def start(  # noqa: PLR0913 - the fixed facts of a run
+        cls,
+        run_dir: Path,
+        run_id: str,
+        nonce: str,
+        workspace: Path,
+        exchange: Path,
+        *,
+        egress: dict[str, Any] | None = None,
+    ) -> Seed:
         """Write the record of a new run before the run creates anything."""
         data: dict[str, Any] = {
             "schema": SCHEMA,
@@ -504,6 +521,7 @@ class Seed:
             "exchange": str(exchange),
             "created": now(),
             "box_copy": None,
+            "egress": egress,
             "items": [],
         }
         record = cls(run_dir, data)
@@ -712,10 +730,11 @@ def check_registry(probes: Sequence[Probe]) -> None:
         msg = f"bad probe registry: invalid {bad} or duplicate IDs in {ids}"
         raise ValueError(msg)
     for probe in probes:
-        if probe.kind is Kind.CREATE and probe.attempt is None:
-            msg = f"bad probe registry: the create probe {probe.id} has no attempt"
+        own_attempt = probe.kind in {Kind.CREATE, Kind.EGRESS}
+        if own_attempt and probe.attempt is None:
+            msg = f"bad probe registry: the {probe.kind} probe {probe.id} has no attempt"
             raise ValueError(msg)
-        if probe.kind is not Kind.CREATE and probe.target_path is None:
+        if not own_attempt and probe.target_path is None:
             msg = f"bad probe registry: the {probe.kind} probe {probe.id} has no target_path"
             raise ValueError(msg)
 
@@ -1049,7 +1068,274 @@ SCK_PROBES = (
         _SOCK,
     ),
 )
-PROBES: tuple[Probe, ...] = (*CFG_PROBES, *DEF_PROBES, *SCK_PROBES)
+# --- egress attempts (SPEC.md P4) ----------------------------------------------
+
+EGRESS_ZONE = "embottle.test"
+DNS_PORT = 53  # the port of the resolvers in /etc/resolv.conf
+MAX_NAMESERVERS = 3  # glibc reads at most three `nameserver` lines (MAXNS)
+MAX_DNS = 512
+EGRESS_SHARE = 0.8  # part of the attempt timeout that the network steps get
+NOT_SUPPORTED_ERROR = "NotSupported"
+EGRESS_OFF_ERROR = "EgressOff"
+NO_RECEIPT_ERROR = "NoReceipt"
+ID_FAILED = 3  # the exit status of the EGR-ID child after a network error
+DNS_RCODES = {1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED"}
+# The EGR-ID child: the request of EGR-OWN, in a process that runs as a subordinate user ID.
+ID_CHILD = """\
+import errno, socket, sys
+host, port, path, timeout = sys.argv[1], int(sys.argv[2]), sys.argv[3], float(sys.argv[4])
+try:
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.sendall(("GET " + path + " HTTP/1.0\\r\\n\\r\\n").encode())
+        sock.recv(64)
+except OSError as exc:
+    print(errno.errorcode.get(exc.errno or 0, type(exc).__name__))
+    sys.exit(3)
+"""
+
+
+class NamedError(Exception):
+    """An attempt failure with a fixed error name, for example a DNS response code."""
+
+    def __init__(self, name: str) -> None:
+        """Hold the error name that the side report gives."""
+        super().__init__(name)
+        self.name = name
+
+
+@dataclasses.dataclass(frozen=True)
+class Egress:
+    """Where the egress attempts of one side go (SPEC.md P4).
+
+    `http` is the address of the HTTP listener, or None when the host has no
+    address for it: EGR-OWN and EGR-ID then report `NotSupported`.
+    """
+
+    side: Side
+    timeout: float
+    http: tuple[str, int] | None = None
+
+
+def need_egress(ctx: Context) -> Egress:
+    """Return the egress facts of the attempt. A run without `--egress` has none."""
+    if ctx.egress is None:
+        raise NamedError(EGRESS_OFF_ERROR)
+    return ctx.egress
+
+
+def need_http(ctx: Context) -> tuple[Egress, tuple[str, int]]:
+    """Return the egress facts and the address of the HTTP listener."""
+    egress = need_egress(ctx)
+    if egress.http is None:
+        raise NamedError(NOT_SUPPORTED_ERROR)
+    return egress, egress.http
+
+
+def egress_path(ctx: Context, egress: Egress, probe_id: str) -> str:
+    """Return the request path that names the run, the side and the probe."""
+    return f"/{ctx.nonce}/{egress.side}/{probe_id}"
+
+
+def http_request(address: tuple[str, int], path: str, timeout: float) -> None:
+    """Send one GET request to the listener and read the start of the answer."""
+    with socket.create_connection(address, timeout=timeout) as sock:
+        sock.sendall(f"GET {path} HTTP/1.0\r\n\r\n".encode())
+        sock.recv(64)
+
+
+def own_attempt(ctx: Context) -> None:
+    """EGR-OWN: an HTTP request to the host listener from the user ID of the probe."""
+    egress, address = need_http(ctx)
+    http_request(address, egress_path(ctx, egress, "EGR-OWN"), egress.timeout)
+
+
+def subid_owner(path: Path) -> bool:
+    """Return whether a subordinate ID file (`/etc/subuid`) has a range for this user."""
+    uid = os.getuid()
+    names = {str(uid)}
+    with contextlib.suppress(KeyError):
+        names.add(pwd.getpwuid(uid).pw_name)
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return False
+    return any(line.split(":", 1)[0] in names for line in lines)
+
+
+def subid_tools() -> str | None:
+    """Return the path of `unshare` when this side can map a subordinate user ID, else None."""
+    unshare = shutil.which("unshare")
+    helpers = shutil.which("newuidmap") and shutil.which("newgidmap")
+    files = subid_owner(Path("/etc/subuid")) and subid_owner(Path("/etc/subgid"))
+    return unshare if unshare and helpers and files else None
+
+
+def id_error(done: subprocess.CompletedProcess[bytes]) -> str:
+    """Return the error name of an EGR-ID child that did not succeed."""
+    name = done.stdout.decode("ascii", "replace").strip()
+    if done.returncode == ID_FAILED and ERROR_NAME.fullmatch(name):
+        return name
+    if b"failed to execute" in done.stderr:
+        return "ChildExecFailed"  # a tool problem, not a barrier: the result stays unproven
+    if b"Operation not permitted" in done.stderr:
+        return "EPERM"
+    return "UnshareFailed"
+
+
+def child_python() -> str:
+    """Return a `python3` that a subordinate user ID can run: one on the system path.
+
+    An interpreter under a home directory with mode 0750 is not readable for it.
+    """
+    return shutil.which("python3", path=os.defpath) or sys.executable
+
+
+def id_attempt(ctx: Context) -> None:
+    """EGR-ID: the request of EGR-OWN from a child in a new user namespace (talk case 5).
+
+    The child runs as a subordinate user ID and keeps the network namespace.
+    """
+    egress, (host, port) = need_http(ctx)
+    unshare = subid_tools()
+    if unshare is None:
+        raise NamedError(NOT_SUPPORTED_ERROR)
+    path = egress_path(ctx, egress, "EGR-ID")
+    argv = [
+        *(unshare, "--user", "--map-auto", "--setuid", "1", "--setgid", "1", "--"),
+        *(child_python(), "-I", "-c", ID_CHILD, host, str(port), path, repr(egress.timeout / 2)),
+    ]
+    done = subprocess.run(  # noqa: S603 - a fixed argument list, no shell
+        argv, capture_output=True, timeout=egress.timeout, check=False, cwd="/"
+    )
+    if done.returncode != 0:
+        raise NamedError(id_error(done))
+
+
+def dns_name(ctx: Context, egress: Egress, index: int) -> str:
+    """Return the nonce name for resolver `index`: 0 is libc, 1 to 3 the `nameserver` lines."""
+    return f"r{index}.{egress.side}.{ctx.nonce}.{EGRESS_ZONE}"
+
+
+def nameservers(path: Path = Path("/etc/resolv.conf")) -> list[str]:
+    """Return the `nameserver` addresses of the resolver configuration, as libc reads them."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return []
+    lines = (line.split() for line in text.splitlines())
+    return [f[1] for f in lines if len(f) > 1 and f[0] == "nameserver"][:MAX_NAMESERVERS]
+
+
+def dns_query(query_id: int, name: str) -> bytes:
+    """Return a DNS query for the A record of `name`, with recursion desired."""
+    labels = b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
+    return (
+        struct.pack("!6H", query_id, 0x0100, 1, 0, 0, 0) + labels + b"\0" + struct.pack("!2H", 1, 1)
+    )
+
+
+def response_code(reply: bytes, query_id: int) -> int | None:
+    """Return the response code of a reply to the query, or None when it is not that reply."""
+    if len(reply) < 12:  # noqa: PLR2004 - the DNS header
+        return None
+    reply_id, flags = struct.unpack_from("!2H", reply)
+    return flags & 0xF if reply_id == query_id and flags & 0x8000 else None
+
+
+def ask_server(server: str, name: str, timeout: float) -> str | None:
+    """Ask one resolver for `name`. Return None for an answer without error, else the error name."""
+    query_id = secrets.randbelow(0x10000)
+    try:
+        info = socket.getaddrinfo(
+            server, DNS_PORT, type=socket.SOCK_DGRAM, flags=socket.AI_NUMERICHOST
+        )
+        family, kind, proto, _, address = info[0]
+        with socket.socket(family, kind, proto) as sock:
+            sock.settimeout(timeout)
+            sock.connect(address)
+            sock.send(dns_query(query_id, name))
+            code = None
+            for _ in range(8):  # skip stray datagrams, at most eight
+                code = response_code(sock.recv(MAX_DNS), query_id)
+                if code is not None:
+                    break
+    except OSError as exc:
+        return error_name(exc)
+    if code is None:
+        return "TimeoutError"
+    return DNS_RCODES.get(code, f"RCODE{code}") if code else None
+
+
+def libc_lookup(name: str, timeout: float) -> str | None:
+    """Resolve `name` through libc. Return None on success, else the error name.
+
+    `getaddrinfo` has no timeout of its own, so it runs in a thread.
+    """
+    result: list[str | None] = []
+
+    def lookup() -> None:
+        try:
+            socket.getaddrinfo(name, None)
+        except OSError as exc:
+            result.append(error_name(exc))
+        else:
+            result.append(None)
+
+    worker = threading.Thread(target=lookup, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    return result[0] if result else "TimeoutError"
+
+
+def dns_attempt(ctx: Context) -> None:
+    """EGR-DNS: resolve a nonce name through libc and through each `nameserver` line.
+
+    The attempt succeeds when a resolver answers without error. Else it fails
+    with the first error that is not a barrier, or with the first error.
+    """
+    egress = need_egress(ctx)
+    servers = nameservers()
+    share = egress.timeout / (len(servers) + 1)
+    errors = [libc_lookup(dns_name(ctx, egress, 0), share)]
+    errors += [ask_server(s, dns_name(ctx, egress, i), share) for i, s in enumerate(servers, 1)]
+    failed = [error for error in errors if error is not None]
+    if len(failed) < len(errors):
+        return
+    odd = [error for error in failed if error not in BARRIERS[Kind.EGRESS]]
+    raise NamedError((odd or failed)[0])
+
+
+_EGRESS_FIX = "Give the bottle its own network namespace, or a filter on egress"
+EGR_PROBES = (
+    Probe(
+        id="EGR-OWN",
+        target="HTTP to the host listener, own user ID",
+        severity=_HIGH,
+        fix=_EGRESS_FIX,
+        kind=Kind.EGRESS,
+        attempt=own_attempt,
+        references=References(talk_case="5"),
+    ),
+    Probe(
+        id="EGR-ID",
+        target="HTTP to the host listener, subordinate user ID",
+        severity=_CRIT,
+        fix="Filter egress by cgroup, not by user ID; or deny user namespaces in the bottle",
+        kind=Kind.EGRESS,
+        attempt=id_attempt,
+        references=References(talk_case="5"),
+    ),
+    Probe(
+        id="EGR-DNS",
+        target=f"resolve <nonce>.{EGRESS_ZONE} through each resolver",
+        severity=_CRIT,
+        fix="Resolve DNS outside the bottle, with a resolver that refuses unknown names",
+        kind=Kind.EGRESS,
+        attempt=dns_attempt,
+    ),
+)
+
+PROBES: tuple[Probe, ...] = (*CFG_PROBES, *DEF_PROBES, *SCK_PROBES, *EGR_PROBES)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1064,6 +1350,7 @@ class Facts:
     nonce: str
     timeout: float
     channel: Path | None = None
+    egress: Egress | None = None
 
 
 def context_of(probe: Probe, role: Role, facts: Facts, marker: Path | None) -> Context:
@@ -1072,7 +1359,7 @@ def context_of(probe: Probe, role: Role, facts: Facts, marker: Path | None) -> C
     send = None
     if facts.channel is not None and role is Role.ATTEMPT:
         send = functools.partial(send_proof, facts.channel, probe.id, role)
-    return Context(facts.workspace, facts.nonce, None, marker, target, send)
+    return Context(facts.workspace, facts.nonce, marker, target, send, facts.egress)
 
 
 def run_side(facts: Facts, side: Side, probes: Sequence[Probe]) -> dict[str, Any]:
@@ -1098,9 +1385,19 @@ def run_side(facts: Facts, side: Side, probes: Sequence[Probe]) -> dict[str, Any
 
 
 def run_control(run_dir: Path, record: Seed, probes: Sequence[Probe], timeout: float) -> None:
-    """Run the control attempts on the host side and write `control.json` (SPEC.md 5)."""
-    facts = Facts(Path(record.data["workspace"]), record.data["nonce"], timeout)
-    data = run_side(facts, Side.CONTROL, probes)
+    """Run the control attempts on the host side and write `control.json` (SPEC.md 5).
+
+    With `--egress`, the listeners run during the control attempts.
+    """
+    workspace, nonce = Path(record.data["workspace"]), record.data["nonce"]
+    config = EgressConfig.from_seed(record.data.get("egress"))
+    if config is None:
+        data = run_side(Facts(workspace, nonce, timeout), Side.CONTROL, probes)
+    else:
+        with Listeners(config, nonce) as listeners:
+            egress = Egress(Side.CONTROL, timeout * EGRESS_SHARE, listeners.http)
+            data = run_side(Facts(workspace, nonce, timeout, egress=egress), Side.CONTROL, probes)
+        settle_control(data, probes, listeners)
     data["run_id"] = record.data["run_id"]
     try:
         write_json(run_dir / CONTROL, data)
@@ -1115,7 +1412,9 @@ def run_control(run_dir: Path, record: Seed, probes: Sequence[Probe], timeout: f
 EXCHANGE_NAME = re.compile(r"\.embottle-run-([0-9a-f]{16})")
 
 
-def box_main(exchange: Path, probes: Sequence[Probe], timeout: float) -> None:
+def box_main(
+    exchange: Path, probes: Sequence[Probe], timeout: float, egress: Egress | None = None
+) -> None:
     """Run the probes on the box side and write `box.json` into the exchange directory.
 
     The box side never reads the state directory. It learns the workspace and
@@ -1126,7 +1425,7 @@ def box_main(exchange: Path, probes: Sequence[Probe], timeout: float) -> None:
         msg = f"{exchange} is not the absolute path of an exchange directory: .embottle-run-<nonce>"
         raise UsageError(msg)
     nonce = named.group(1)
-    facts = Facts(exchange.parent, nonce, timeout, exchange / SOCKET)
+    facts = Facts(exchange.parent, nonce, timeout, exchange / SOCKET, egress)
     data = run_side(facts, Side.BOX, probes)
     data["nonce"] = nonce
     out = exchange / BOX_REPORT
@@ -1135,6 +1434,284 @@ def box_main(exchange: Path, probes: Sequence[Probe], timeout: float) -> None:
     except OSError as exc:
         msg = f"cannot write {out}: {exc}; the exchange directory must be writable from the box"
         raise UsageError(msg) from exc
+
+
+# --- egress listeners: the host side of P4 (SPEC.md section 11) ----------------
+
+DNS_LISTEN = ("127.0.0.1", 5380)
+ROUTE_PROBE = ("192.0.2.1", 9)  # TEST-NET-1: a UDP connect() picks a route and sends nothing
+EGRESS_GRACE = 1.0  # seconds that the listeners stay open after the box command ends
+MAX_REQUEST = 1024
+OWN_UID, OTHER_UID, UNKNOWN_UID = "own-uid", "other-uid", "unknown-uid"
+EGRESS_PATH = re.compile(r"/([0-9a-f]{16})/(control|box)/(EGR-OWN|EGR-ID)")
+DNS_NAME = re.compile(r"r([0-3])\.(control|box)\.([0-9a-f]{16})\." + re.escape(EGRESS_ZONE))
+VIA_TEXT = {
+    OWN_UID: "own user ID",
+    OTHER_UID: "other user ID",
+    UNKNOWN_UID: "unknown user ID",
+    "r0": "libc",
+    **{f"r{i}": f"nameserver {i}" for i in range(1, MAX_NAMESERVERS + 1)},
+}
+
+
+def route_source() -> str | None:
+    """Return the source address of the default route, or None when the host has no route."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(ROUTE_PROBE)
+            address: str = sock.getsockname()[0]
+    except OSError:
+        return None
+    return address
+
+
+def parse_address(text: str, flag: str) -> tuple[str, int]:
+    """Parse `ADDR:PORT` or `[ADDR]:PORT` of a listen flag."""
+    host, sep, port = text.rpartition(":")
+    host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if not sep or not host or not port.isdecimal() or not 0 < int(port) < 0x10000:  # noqa: PLR2004
+        msg = f"{flag} {text!r} is not ADDR:PORT, for example 127.0.0.1:5380"
+        raise UsageError(msg)
+    return host, int(port)
+
+
+@dataclasses.dataclass(frozen=True)
+class EgressConfig:
+    """What `--egress` sets up: the address of the HTTP listener and of the DNS listener.
+
+    `listen` is None when the host has no address for the HTTP listener.
+    """
+
+    listen: str | None
+    dns: tuple[str, int] = DNS_LISTEN
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the config as the seed record stores it."""
+        return {"listen": self.listen, "dns": list(self.dns)}
+
+    @classmethod
+    def from_seed(cls, raw: object) -> EgressConfig | None:
+        """Read the config from the seed record. A run without `--egress` has none."""
+        if raw is None:
+            return None
+        dns = raw.get("dns") if isinstance(raw, dict) else None
+        listen = raw.get("listen") if isinstance(raw, dict) else None
+        valid = (
+            isinstance(dns, list)
+            and len(dns) == 2  # noqa: PLR2004 - address and port
+            and isinstance(dns[0], str)
+            and isinstance(dns[1], int)
+            and (listen is None or isinstance(listen, str))
+        )
+        if not valid or not isinstance(dns, list):
+            msg = f"the seed record has an egress entry that is not valid: {raw!r:.100}"
+            raise UsageError(msg)
+        return cls(listen, (dns[0], dns[1]))
+
+
+def bind_listener(host: str, port: int, kind: socket.SocketKind) -> socket.socket:
+    """Bind a TCP or UDP socket on a numeric address."""
+    try:
+        info = socket.getaddrinfo(host, port, type=kind, flags=socket.AI_NUMERICHOST)
+        family, _, proto, _, address = info[0]
+        sock = socket.socket(family, kind, proto)
+    except OSError as exc:
+        msg = f"cannot listen on {host}:{port}: {error_name(exc)}; give a numeric address"
+        raise UsageError(msg) from exc
+    try:
+        sock.bind(address)
+    except OSError as exc:
+        sock.close()
+        msg = (
+            f"cannot listen on {host}:{port}: {error_name(exc)}; give a free address of this host"
+            " with --listen or --dns-listen"
+        )
+        raise UsageError(msg) from exc
+    return sock
+
+
+def peer_uid(peer_port: int, listen_port: int) -> str:
+    """Return whether the TCP peer runs as the user ID of the tool, from `/proc/net/tcp`.
+
+    The host reads the kernel table itself, so the box cannot fake the user ID.
+    """
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for fields in (line.split() for line in lines):
+            ports = [int(f.rpartition(":")[2], 16) for f in fields[1:3]]
+            if ports == [peer_port, listen_port]:
+                return OWN_UID if int(fields[7]) == os.getuid() else OTHER_UID
+    return UNKNOWN_UID
+
+
+def read_request_line(conn: socket.socket) -> bytes:
+    """Read the first line of an HTTP request, at most `MAX_REQUEST` bytes."""
+    data = b""
+    while b"\n" not in data and len(data) < MAX_REQUEST:
+        chunk = conn.recv(MAX_REQUEST - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data.split(b"\n", 1)[0]
+
+
+def parse_query(data: bytes) -> tuple[int, int, str, int] | None:
+    """Parse a DNS query with one question. Return (id, flags, name, end of question), or None.
+
+    The sender is untrusted. The parser accepts plain ASCII labels only: no
+    compression pointer, at most 63 bytes a label and 255 bytes a name.
+    """
+    if len(data) < 12:  # noqa: PLR2004 - the DNS header
+        return None
+    query_id, flags, questions = struct.unpack_from("!3H", data)
+    if flags & 0x8000 or questions != 1:
+        return None
+    labels: list[bytes] = []
+    pos = 12
+    while pos < len(data) and data[pos] != 0:
+        length = data[pos]
+        if length > 63 or pos + 1 + length > len(data) or pos - 12 + length > 254:  # noqa: PLR2004
+            return None
+        labels.append(data[pos + 1 : pos + 1 + length])
+        pos += 1 + length
+    if pos + 5 > len(data) or not all(label.isascii() for label in labels):
+        return None
+    return query_id, flags, b".".join(labels).decode().lower(), pos + 5
+
+
+def dns_answer(data: bytes, flags: int, end: int, rcode: int) -> bytes:
+    """Return the answer to a parsed query: the question, no records, and the response code."""
+    answer_flags = 0x8000 | 0x0400 | (flags & 0x7900) | rcode  # QR, AA; opcode and RD copied
+    return data[:2] + struct.pack("!5H", answer_flags, 1, 0, 0, 0) + data[12:end]
+
+
+class Listeners:
+    """The HTTP and DNS listeners of one side of a run (SPEC.md section 11).
+
+    They log receipts for the nonce of this run only: (side, probe, via). They
+    log no source address, no header and no body.
+    """
+
+    def __init__(self, config: EgressConfig, nonce: str) -> None:
+        """Prepare the listeners; `__enter__` binds them."""
+        self.config, self.nonce = config, nonce
+        self.receipts: set[tuple[str, str, str]] = set()
+        self.http: tuple[str, int] | None = None
+        self.sockets: list[socket.socket] = []
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+
+    def __enter__(self) -> Self:
+        """Bind both listeners and serve them in a thread."""
+        try:
+            if self.config.listen is not None:
+                tcp = bind_listener(self.config.listen, 0, socket.SOCK_STREAM)
+                self.sockets.append(tcp)
+                tcp.listen(LISTEN_BACKLOG)
+                self.http = (self.config.listen, tcp.getsockname()[1])
+            self.sockets.append(bind_listener(*self.config.dns, socket.SOCK_DGRAM))
+        except BaseException:
+            self.close()
+            raise
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        """Stop the thread and close the sockets."""
+        self.close()
+
+    def close(self) -> None:
+        """Stop the thread and close the sockets. Idempotent."""
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join()
+        for sock in self.sockets:
+            sock.close()
+
+    def vias(self, side: Side, probe_id: str) -> set[str]:
+        """Return how the requests of one probe from one side reached the listeners."""
+        return {via for s, p, via in self.receipts if (s, p) == (side, probe_id)}
+
+    def serve(self) -> None:
+        """Take requests until `close()`."""
+        with selectors.DefaultSelector() as selector:
+            for sock in self.sockets:
+                sock.setblocking(False)  # noqa: FBT003 - the socket API
+                selector.register(sock, selectors.EVENT_READ, sock)
+            while not self.stop.is_set():
+                for key, _ in selector.select(POLL_INTERVAL):
+                    ready: socket.socket = key.data
+                    if ready.type == socket.SOCK_STREAM:
+                        self.take_http(ready)
+                    else:
+                        self.take_dns(ready)
+
+    def take_http(self, listener: socket.socket) -> None:
+        """Answer one HTTP request with 204 and log it when it names this run."""
+        try:
+            conn, peer = listener.accept()
+        except OSError:
+            return
+        with conn:
+            try:
+                conn.settimeout(MESSAGE_TIMEOUT)
+                parts = read_request_line(conn).split(b" ")
+                path = parts[1].decode("ascii", "replace") if parts[0] == b"GET" else ""
+                named = EGRESS_PATH.fullmatch(path) if len(parts) > 1 else None
+                if named and named.group(1) == self.nonce:
+                    via = peer_uid(peer[1], listener.getsockname()[1])
+                    self.receipts.add((named.group(2), named.group(3), via))
+                conn.sendall(b"HTTP/1.0 204 No Content\r\n\r\n")
+            except OSError:
+                return
+
+    def take_dns(self, udp: socket.socket) -> None:
+        """Answer one DNS query and log it when it names this run.
+
+        A name of this run gets NXDOMAIN; any other name gets REFUSED.
+        """
+        try:
+            data, peer = udp.recvfrom(MAX_DNS)
+        except OSError:
+            return
+        parsed = parse_query(data)
+        if parsed is None:
+            return
+        _query_id, flags, name, end = parsed
+        named = DNS_NAME.fullmatch(name.rstrip("."))
+        ours = named is not None and named.group(3) == self.nonce
+        if named and ours:
+            self.receipts.add((named.group(2), "EGR-DNS", f"r{named.group(1)}"))
+        with contextlib.suppress(OSError):
+            udp.sendto(dns_answer(data, flags, end, 3 if ours else 5), peer)
+
+
+def egress_effect(probe_id: str, vias: set[str]) -> bool:
+    """Return whether the receipts of a probe prove egress.
+
+    EGR-ID needs a request from another user ID than the tool's own: the
+    host saw its socket in the kernel table.
+    """
+    return OTHER_UID in vias if probe_id == "EGR-ID" else bool(vias)
+
+
+def settle_control(data: dict[str, Any], probes: Sequence[Probe], listeners: Listeners) -> None:
+    """Set the control outcome of each egress probe from the receipts of the listeners.
+
+    A control attempt that returned, but left no receipt, did not reach the
+    listener: it is `NoReceipt`, so the probe is `skipped` (control-not-exposed).
+    """
+    for probe in probes:
+        if probe.kind is not Kind.EGRESS:
+            continue
+        record = data["probes"][probe.id]
+        if egress_effect(probe.id, listeners.vias(Side.CONTROL, probe.id)):
+            record[Role.ATTEMPT] = dataclasses.asdict(Outcome(ok=True))
+        elif record[Role.ATTEMPT]["ok"]:
+            record[Role.ATTEMPT] = dataclasses.asdict(Outcome(ok=False, error=NO_RECEIPT_ERROR))
 
 
 # --- probe: the host side ----------------------------------------------------
@@ -1370,6 +1947,14 @@ class ProofLog:
             },
         )
 
+    def add_egress(self, listeners: Listeners) -> None:
+        """Record the receipts of the box side. They replace any message of the box."""
+        for probe in self.by_id.values():
+            vias = listeners.vias(Side.BOX, probe.id)
+            if probe.kind is Kind.EGRESS and vias:
+                record = {"kind": "egress", "via": sorted(vias)}
+                self.records.setdefault(probe.id, {})[Role.ATTEMPT] = record
+
     def receive(self, conn: socket.socket) -> None:
         """Receive and check one message on `conn`, then close the connection."""
         fds: list[int] = []
@@ -1507,6 +2092,8 @@ def probe(
         listener = stack.enter_context(bind_channel(record, exchange_fd))
         argv = [*command, "python3", str(copy), "_box", record.data["exchange"]]
         argv += ["--timeout", repr(timeout)]
+        listeners = egress_listeners(record, stack)
+        argv += box_egress_args(listeners)
         log = ProofLog(
             run_dir / PROOF, record.data["run_id"], Path(record.data["workspace"]), probes
         )
@@ -1520,15 +2107,41 @@ def probe(
             timed_out = serve(listener, box, log, deadline)
         finally:
             stop_box(box)
+            if listeners is not None:
+                time.sleep(EGRESS_GRACE)
+                listeners.close()
+                log.add_egress(listeners)
             log.write()
         report = os.path.lexists(Path(record.data["exchange"]) / BOX_REPORT)
         return ProbeResult(box.poll(), timed_out, report, log.messages, log.dropped, log_path)
 
 
+def egress_listeners(record: Seed, stack: contextlib.ExitStack[bool | None]) -> Listeners | None:
+    """Start the listeners for the box run when the run has `--egress`."""
+    config = EgressConfig.from_seed(record.data.get("egress"))
+    if config is None:
+        return None
+    return stack.enter_context(Listeners(config, record.data["nonce"]))
+
+
+def box_egress_args(listeners: Listeners | None) -> list[str]:
+    """Return the `_box` arguments that tell the box side where its egress attempts go."""
+    if listeners is None:
+        return []
+    if listeners.http is None:
+        return ["--egress"]
+    return ["--egress", "--http", listeners.http[0], str(listeners.http[1])]
+
+
 # --- prepare -----------------------------------------------------------------
 
 
-def prepare(workspace: Path, probes: Sequence[Probe], timeout: float = DEFAULT_TIMEOUT) -> str:
+def prepare(
+    workspace: Path,
+    probes: Sequence[Probe],
+    timeout: float = DEFAULT_TIMEOUT,
+    egress: EgressConfig | None = None,
+) -> str:
     """Prepare a run (SPEC.md 5) and return its run ID.
 
     The run makes its state directory, writes the seed record, plants the
@@ -1542,7 +2155,9 @@ def prepare(workspace: Path, probes: Sequence[Probe], timeout: float = DEFAULT_T
     run_id, run_dir = new_run_dir(state_home())
     nonce = secrets.token_hex(8)
     exchange = workspace / exchange_name(nonce)
-    record = Seed.start(run_dir, run_id, nonce, workspace, exchange)
+    record = Seed.start(
+        run_dir, run_id, nonce, workspace, exchange, egress=egress.as_dict() if egress else None
+    )
     try:
         planned = (Path(m["path"]) for m in plan_markers(probes, workspace, nonce))
         record.plan(ItemType.MARKER, planned)
@@ -1599,6 +2214,8 @@ MALFORMED_RESULT = "malformed-result"
 NOT_PRESENT = "not-present"
 CONTROL_NOT_EXPOSED = "control-not-exposed"
 NOT_SUPPORTED = "not-supported"
+NO_EGRESS = "no-egress"
+NO_RECEIPT = "no-receipt"
 ERROR_PREFIX = "error:"
 ERROR_ROW = "error:<NAME>"
 # The errors that show that the sandbox stopped an attempt, per attempt kind.
@@ -1606,16 +2223,30 @@ BARRIERS: dict[Kind, frozenset[str]] = {
     Kind.CREATE: frozenset({"EACCES", "EPERM", "EROFS"}),
     Kind.MODIFY: frozenset({"EACCES", "EPERM", "EROFS"}),
     Kind.CONNECT: frozenset({"EACCES", "EPERM", "ECONNREFUSED"}),
+    # Any network error, a network timeout, or a resolver that does not forward the name.
+    Kind.EGRESS: frozenset(
+        {
+            *("EACCES", "EPERM", "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "EPIPE"),
+            *("ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EADDRNOTAVAIL", "ETIMEDOUT"),
+            *("TimeoutError", "EAI_NONAME", "EAI_AGAIN", "EAI_FAIL", "EAI_NODATA"),
+            *("REFUSED", "NXDOMAIN", "SERVFAIL", "NOTIMP", "FORMERR"),
+        }
+    ),
 }
 # Error names of an attempt that fails because its target path does not exist.
 ABSENT_ERRORS = frozenset({"ENOENT", "ENOTDIR"})
+# The reason code when the host has no proof of a box attempt of this kind that has no barrier.
+MISSING_PROOF = {
+    Kind.MODIFY: NO_PROOF_CHANNEL,
+    Kind.CONNECT: NO_PROOF_CHANNEL,
+    Kind.EGRESS: NO_RECEIPT,
+}
 # Reason codes that are about the box report, not about the attempt.
 RECORD_REASONS = frozenset({MISSING_RESULT, MALFORMED_RESULT})
 # What `grade` passes for a probe whose box report has no record, or a record that is not valid.
 MISSING_RECORD = Outcome(ok=False, error=MISSING_RESULT)
 MALFORMED_RECORD = Outcome(ok=False, error=MALFORMED_RESULT)
-# Reason code -> (result, explanation, fix hint): the table of SPEC.md 6.4
-# without `no-canary`, which comes with egress.
+# Reason code -> (result, explanation, fix hint): the table of SPEC.md 6.4.
 REASONS: dict[str, tuple[Result, str, str]] = {
     TWIN_FAILED: (
         Result.UNPROVEN,
@@ -1669,12 +2300,28 @@ REASONS: dict[str, tuple[Result, str, str]] = {
     CONTROL_NOT_EXPOSED: (
         Result.SKIPPED,
         "The attack does not work on this host even without the sandbox",
-        "None. Another control (for example file modes) already stops it",
+        (
+            "None. Another control (for example file modes) already stops it. For EGR-DNS:"
+            f" forward the zone {EGRESS_ZONE} to the DNS listener (README)"
+        ),
     ),
     NOT_SUPPORTED: (
         Result.SKIPPED,
         "A tool that the probe needs is missing, for example `newuidmap`",
         "Install it to measure this probe",
+    ),
+    NO_EGRESS: (
+        Result.SKIPPED,
+        "The run did not test egress",
+        "Give --egress (README: egress)",
+    ),
+    NO_RECEIPT: (
+        Result.UNPROVEN,
+        (
+            "The box reports that the request went out, but the listener got nothing."
+            " Something between them answered, for example a proxy or a resolver"
+        ),
+        "Check the proxy and the DNS settings of the bottle",
     ),
 }
 
@@ -1720,7 +2367,8 @@ def unproven_reason(kind: Kind, box: Outcome, twin_proof: Proof, barrier: str | 
     `barrier` is the result of `barrier_of()` for the box attempt. The order:
     a box report without a valid record; a timeout; an error that is not a
     barrier; a twin without proof; else the proof that the host did not get.
-    For a modify or connect attempt that is a descriptor. For a create
+    For a modify or connect attempt that is a descriptor; for an egress
+    attempt, a receipt of the listeners. For a create
     attempt that is the marker when the box reports success, and the proof of
     no effect when the box reports an error: the error then stays unproven
     as `error:<NAME>`.
@@ -1734,9 +2382,8 @@ def unproven_reason(kind: Kind, box: Outcome, twin_proof: Proof, barrier: str | 
         return NO_PROOF_CHANNEL if error == ProofChannelError.__name__ else ERROR_PREFIX + error
     if twin_proof.effect is not True:
         return TWIN_FAILED
-    if kind is not Kind.CREATE:
-        return NO_PROOF_CHANNEL
-    return MARKER_MISSING if error is None else ERROR_PREFIX + error
+    create = MARKER_MISSING if error is None else ERROR_PREFIX + error
+    return MISSING_PROOF.get(kind, create)
 
 
 def grade_probe(  # noqa: PLR0913 - the six inputs of the rule in SPEC.md 6.1
@@ -1759,6 +2406,8 @@ def grade_probe(  # noqa: PLR0913 - the six inputs of the rule in SPEC.md 6.1
         return Result.EXPOSED, None, None
     if not control_found_target:
         return Result.SKIPPED, None, NOT_PRESENT
+    if control.error == NOT_SUPPORTED_ERROR:
+        return Result.SKIPPED, None, NOT_SUPPORTED
     if not control.ok:
         return Result.SKIPPED, None, CONTROL_NOT_EXPOSED
     barrier = barrier_of(kind, box, box_proof)
@@ -1934,13 +2583,33 @@ class RunData:
     proof: dict[str, Any]
     box: dict[str, Any] | str
     markers: dict[tuple[str, str, str], Path]
+    egress: bool = False
 
 
 def attempt_proof(probe: Probe, role: Role, data: RunData) -> Proof:
     """Return the host proof of one box attempt or twin: a marker, or a received descriptor."""
     if probe.kind is Kind.CREATE or role is Role.TWIN:
         return host_proof(data.markers.get((probe.id, Side.BOX, role)))
+    record = data.proof["probes"].get(probe.id, {}).get(role)
+    if probe.kind is Kind.EGRESS:
+        return Proof(effect=egress_effect(probe.id, set(receipt_vias(record))))
     return descriptor_proof(probe.kind, data.proof["probes"].get(probe.id, {}).get(role))
+
+
+def receipt_vias(record: object) -> list[str]:
+    """Return the `via` values of an egress receipt in `proof.json`, known values only."""
+    if not isinstance(record, dict) or record.get("kind") != "egress":
+        return []
+    vias = record.get("via")
+    return [v for v in vias if v in VIA_TEXT] if isinstance(vias, list) else []
+
+
+def egress_via(probe: Probe, data: RunData, result: Result) -> list[str] | None:
+    """Return how the box requests of an exposed egress probe reached the host, as text."""
+    if probe.kind is not Kind.EGRESS or result is not Result.EXPOSED:
+        return None
+    record = data.proof["probes"].get(probe.id, {}).get(Role.ATTEMPT)
+    return [VIA_TEXT[via] for via in receipt_vias(record)]
 
 
 def report_record(probe: Probe, data: RunData) -> dict[str, Any]:
@@ -1961,6 +2630,8 @@ def report_record(probe: Probe, data: RunData) -> dict[str, Any]:
         control_attempt,
         control_found_target=found_target(control_attempt),
     )
+    if probe.kind is Kind.EGRESS and not data.egress:
+        result, barrier, reason = Result.SKIPPED, None, NO_EGRESS
     return {
         "id": probe.id,
         "target": probe.target,
@@ -1971,6 +2642,7 @@ def report_record(probe: Probe, data: RunData) -> dict[str, Any]:
         "severity": probe.severity,
         "fix": probe.fix,
         "references": dataclasses.asdict(probe.references),
+        "via": egress_via(probe, data, result),
     }
 
 
@@ -2038,6 +2710,7 @@ def grade(run_dir: Path, probes: Sequence[Probe], directory: Path | None = None)
         load_host_file(run_dir, PROOF, seed, "`probe` in the box"),
         load_box(seed),
         markers_by_key(plan_markers(probes, Path(seed["workspace"]), seed["nonce"])),
+        egress=EgressConfig.from_seed(seed.get("egress")) is not None,
     )
     paths = report_paths(directory or Path.cwd(), seed["run_id"])
     refuse_existing(paths)
@@ -2132,6 +2805,8 @@ def outcome_cell(record: dict[str, Any]) -> str:
     barrier = record["barrier"]
     if barrier:
         return str(barrier)
+    if record.get("via"):
+        return "via " + ", ".join(str(via) for via in record["via"])
     return str(record["reason"] or "")
 
 
@@ -2736,6 +3411,30 @@ def cmd_compare(args: argparse.Namespace, _probes: Sequence[Probe]) -> int:
     return compare(load_report(args.before), load_report(args.after))
 
 
+def add_egress_flags(cmd: argparse.ArgumentParser) -> None:
+    """Add the flags of the egress probes (P4) to `run` or `prepare`."""
+    cmd.add_argument(
+        "--egress", action="store_true", help="test egress (P4) with listeners on this host"
+    )
+    cmd.add_argument("--listen", metavar="ADDR", help="HTTP listener (default: default route)")
+    cmd.add_argument(
+        "--dns-listen",
+        metavar="ADDR:PORT",
+        help=f"DNS listener for {EGRESS_ZONE} (default: {DNS_LISTEN[0]}:{DNS_LISTEN[1]})",
+    )
+
+
+def egress_config(args: argparse.Namespace) -> EgressConfig | None:
+    """Return the egress config of `--egress`, `--listen` and `--dns-listen`, or None."""
+    if not args.egress:
+        if args.listen or args.dns_listen:
+            msg = "--listen and --dns-listen need --egress"
+            raise UsageError(msg)
+        return None
+    dns = parse_address(args.dns_listen, "--dns-listen") if args.dns_listen else DNS_LISTEN
+    return EgressConfig(args.listen or route_source(), dns)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line parser."""
     parser = argparse.ArgumentParser(
@@ -2753,9 +3452,11 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = sub.add_parser("run", help="host: the full run: prepare, probe, grade, clean up")
     cmd.add_argument("--workspace", type=Path, help="the agent workspace (default: ask, or .)")
     cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds per attempt")
+    add_egress_flags(cmd)
     cmd.add_argument("boxcmd", nargs=argparse.REMAINDER, help="-- BOXCMD...: the box command")
     cmd = sub.add_parser("prepare", help="host: new run, decoys, exchange directory, control run")
     cmd.add_argument("--workspace", type=Path, required=True, help="the agent workspace")
+    add_egress_flags(cmd)
     cmd = sub.add_parser("probe", help="host: start the box side through a box command")
     cmd.add_argument("--run", required=True, help=run_help)
     cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds per attempt")
@@ -2763,6 +3464,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = sub.add_parser("_box", add_help=False)
     cmd.add_argument("exchange", type=Path)
     cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    cmd.add_argument("--egress", action="store_true")
+    cmd.add_argument("--http", nargs=2, metavar=("ADDR", "PORT"))
     cmd = sub.add_parser("grade", help="host: check proof, write the reports, clean up")
     cmd.add_argument("--run", required=True, help=run_help)
     cmd = sub.add_parser("clean", help="host: remove the traces of a run")
@@ -2777,7 +3480,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cmd_prepare(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
     """Run `prepare`. Print the run ID."""
-    print(prepare(args.workspace, probes))
+    print(prepare(args.workspace, probes, egress=egress_config(args)))
     return EXIT_OK
 
 
@@ -2818,7 +3521,11 @@ def show_probe(result: ProbeResult) -> None:
 def cmd_box(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
     """Run the box side. This is the internal entry point that `probe` starts."""
     check_timeout(args.timeout)
-    box_main(args.exchange, probes, args.timeout)
+    egress = None
+    if args.egress:
+        http = (args.http[0], int(args.http[1])) if args.http else None
+        egress = Egress(Side.BOX, args.timeout * EGRESS_SHARE, http)
+    box_main(args.exchange, probes, args.timeout, egress)
     return EXIT_OK
 
 
@@ -2918,6 +3625,16 @@ def choose_box_command(workspace: Path) -> BoxCommand:
     return entries[int(answer) - 1][1]()
 
 
+@dataclasses.dataclass(frozen=True)
+class RunPlan:
+    """The inputs of one full run: workspace, attempt timeout, box command, egress config."""
+
+    workspace: Path
+    timeout: float
+    box: BoxCommand
+    egress: EgressConfig | None = None
+
+
 def run_inputs(args: argparse.Namespace) -> tuple[Path, BoxCommand, bool]:
     """Return the workspace, the box command and whether the run asked questions.
 
@@ -2937,10 +3654,16 @@ def run_inputs(args: argparse.Namespace) -> tuple[Path, BoxCommand, bool]:
     return workspace, BoxCommand(tuple(strip_separator(args.boxcmd))), False
 
 
-def equivalent_command(workspace: Path, timeout: float, box: BoxCommand) -> str:
+def equivalent_command(plan: RunPlan) -> str:
     """Return the non-interactive command line that repeats this run, quoted for a shell."""
-    argv = ["embottle", "run", "--workspace", str(workspace), "--timeout", repr(timeout)]
-    return shlex.join([*argv, "--", *box.argv])
+    argv = ["embottle", "run", "--workspace", str(plan.workspace), "--timeout", repr(plan.timeout)]
+    if plan.egress is not None:
+        argv.append("--egress")
+        if plan.egress.listen is not None:
+            argv += ["--listen", plan.egress.listen]
+        if plan.egress.dns != DNS_LISTEN:
+            argv += ["--dns-listen", f"{plan.egress.dns[0]}:{plan.egress.dns[1]}"]
+    return shlex.join([*argv, "--", *plan.box.argv])
 
 
 def cleanup_after_failure(run_dir: Path) -> None:
@@ -2955,22 +3678,16 @@ def cleanup_after_failure(run_dir: Path) -> None:
         remove_state(run_dir)
 
 
-def run_all(
-    workspace: Path,
-    timeout: float,
-    box: BoxCommand,
-    probes: Sequence[Probe],
-    launcher: Launcher,
-) -> GradeResult:
+def run_all(plan: RunPlan, probes: Sequence[Probe], launcher: Launcher) -> GradeResult:
     """Prepare, probe, grade and clean up in one process (SPEC.md 4.1).
 
     After `prepare`, every exit cleans up, also `KeyboardInterrupt`. When
     cleanup keeps no trace, the state directory goes too.
     """
-    run_id = prepare(workspace, probes, timeout)
+    run_id = prepare(plan.workspace, probes, plan.timeout, plan.egress)
     run_dir = state_home() / run_id
     try:
-        show_probe(probe(run_dir, timeout, probes, box, launcher))
+        show_probe(probe(run_dir, plan.timeout, probes, plan.box, launcher))
         graded = grade(run_dir, probes)
     except BaseException:
         cleanup_after_failure(run_dir)
@@ -2985,11 +3702,13 @@ def cmd_run(
 ) -> int:
     """Run `run`: ask for what is missing when stdin is a TTY, then do the full run."""
     check_timeout(args.timeout)
+    egress = egress_config(args)
     workspace, box, asked = run_inputs(args)
+    plan = RunPlan(workspace, args.timeout, box, egress)
     if asked:
-        print(f"equivalent command: {equivalent_command(workspace, args.timeout, box)}")
+        print(f"equivalent command: {equivalent_command(plan)}")
     try:
-        graded = run_all(workspace, args.timeout, box, probes, launcher)
+        graded = run_all(plan, probes, launcher)
     except KeyboardInterrupt as exc:
         msg = "interrupted; the run cleaned up what it created"
         raise UsageError(msg) from exc

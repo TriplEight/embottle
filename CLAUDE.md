@@ -19,7 +19,7 @@ core build is in `docs/done/feature-core.md`.
 1. This repository is public. No host names, tailnet names, providers, internal paths,
    transaction IDs or key material in any file. Describe incidents in generic words.
 2. The tool never reads a secret value and never writes to an existing file. It sends data
-   only to a canary that the operator runs (`SPEC.md` section 12).
+   only to the listeners of the run, with `--egress` (`SPEC.md` sections 11 and 12).
 3. Every result claim needs host-side proof (ADR 0001). A statement in `box.json` is
    never proof.
 4. Write prose in ASD-STE100 style: active voice, short sentences, one idea per sentence.
