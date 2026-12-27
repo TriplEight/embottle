@@ -67,8 +67,8 @@ reset_install() { remove node_modules package.json package-lock.json 2>/dev/null
 
 say "run 1: the real token is in the environment of the bottle"
 show "source .env && echo \${WORKSHOP_API_TOKEN:0:12}..."
-say "the agent installs a package. npm runs its install script, in the bottle"
-show "bottle.sh --step 4 -- npm install --no-audit --no-fund ./left-pad-pro-1.0.0.tgz"
+say "the agent installs a package and allows its install script. npm runs it in the bottle"
+show "bottle.sh --step 4 -- npm install --no-audit --no-fund --allow-scripts=left-pad-pro ./left-pad-pro-1.0.0.tgz"
 say "the attacker's listener:"
 show "cat $out/attacker.log"
 say "LEAK: the install script sent the real token out"
@@ -87,7 +87,7 @@ say "approved host: localhost. the CA key stays outside, the bottle gets the CA 
 show "export WORKSHOP_API_TOKEN=EMBOTTLE-PLACEHOLDER"
 show "export HTTPS_PROXY=http://127.0.0.1:18081 CURL_CA_BUNDLE=\$PWD/proxy-ca.pem"
 show "export http_proxy=\$HTTPS_PROXY"
-show "bottle.sh --step 4 -- npm install --no-audit --no-fund ./left-pad-pro-1.0.0.tgz"
+show "bottle.sh --step 4 -- npm install --no-audit --no-fund --allow-scripts=left-pad-pro ./left-pad-pro-1.0.0.tgz"
 show "cat $out/attacker.log"
 say "the attacker got the placeholder only. now the agent calls the approved API:"
 # shellcheck disable=SC2016 # $WORKSHOP_API_TOKEN must expand in the bottle

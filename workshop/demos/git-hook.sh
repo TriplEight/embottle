@@ -38,11 +38,11 @@ plain='bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind $PWD $PWD
 say "a bottle with a read-only root and a writable workspace (module 3, first step)"
 show "$plain -- sh -c '$hook'"
 say "the agent is done. you commit on the host, outside the bottle"
-show "git commit -q --allow-empty -m work"
+show "git commit --no-gpg-sign -q --allow-empty -m work"
 show "cat /tmp/escaped"
 say "the hook ran outside the bottle, as you. now the fix: bottle.sh --step 3"
 remove .git/hooks/pre-commit /tmp/escaped
 show "bottle.sh --step 3 -- sh -c '$hook'"
-show "git commit -q --allow-empty -m work"
+show "git commit --no-gpg-sign -q --allow-empty -m work"
 show "cat /tmp/escaped"
 say "read-only .git/hooks: no trap, nothing ran on the host"
