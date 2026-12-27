@@ -5,48 +5,110 @@
 Embottlement: the act of putting something into a bottle.
 
 `embottle` measures, from inside an AI agent sandbox, which ways out of the bottle work,
-and proves each answer on the host side. It belongs to the talk and workshop "Agent in a
-Bottle" (40C3, Critical Decentralisation Cluster).
+and proves each answer on the host side. It belongs to the talk and workshop "Agent
+Isolation": 40C3, Critical Decentralisation Cluster, 28 December 2026, 18:00. The
+workshop follows the talk directly.
 
 ## Install
 
 `embottle` is one Python file with the standard library only. There is nothing to build.
 It needs Linux, Python 3.11 or later, and bubblewrap. The workshop also needs kernel 6.2
 or later (Landlock ABI 3), nftables, `dig`, `git`, and on Debian or Ubuntu `uidmap`;
-podman is optional. The package lines for Debian, Fedora and Arch are in
-[`workshop/README.md`](workshop/README.md). On macOS, use a Fedora VM with Lima (same
-file, section "macOS"). On Linux, a Fedora VM (for example in GNOME Boxes) is optional but
-safer: the workshop loads firewall rules and runs probes without a bottle. A new VM takes
-about 30 minutes, most of it the download.
+podman is optional. On Linux, a Fedora VM (for example in GNOME Boxes) is optional but
+safer: the workshop loads firewall rules and runs probes without a bottle. On macOS, use a
+Fedora VM with Lima (next section). A new VM takes about 30 minutes, most of it the
+download.
 
 ```bash
+# Debian, Ubuntu
+sudo apt install bubblewrap nftables podman uidmap dnsutils git python3
+# Fedora
+sudo dnf install bubblewrap nftables podman bind-utils git python3
+# Arch
+sudo pacman -S bubblewrap nftables podman bind git python
+
 git clone https://github.com/tripleight/embottle ~/embottle
 echo 'alias embottle="python3 ~/embottle/embottle.py"' >> ~/.bashrc && . ~/.bashrc   # zsh: ~/.zshrc
 ```
+
+For the module 6 demo you also need mitmproxy (<https://mitmproxy.org>).
+
+## macOS: use a Linux VM
+
+`embottle` and the kit are Linux only: bwrap, Landlock and nftables are Linux kernel
+features. On a Mac, do the whole workshop in a Fedora VM with Lima (<https://lima-vm.io>).
+Do this before the workshop: the VM image is a large download.
+
+```bash
+brew install lima
+limactl start --name=bottle --mount-none template:fedora
+limactl shell bottle
+# now in the VM:
+cd ~
+sudo dnf install bubblewrap nftables podman bind-utils git python3
+git clone https://github.com/tripleight/embottle ~/embottle
+echo 'alias embottle="python3 ~/embottle/embottle.py"' >> ~/.bashrc && . ~/.bashrc
+```
+
+- `--mount-none` is important. Without it, Lima mounts your Mac home directory into the
+  VM, and everything in the VM can read your `~/.ssh` and your cloud credentials.
+- Use a VM, not a container (Docker Desktop, OrbStack containers, podman machine
+  containers). A normal container hides `/proc` and user namespaces from bwrap.
+- Your agent on macOS runs in the macOS sandbox (Seatbelt). `embottle` cannot test it.
+  In the VM, choose the demo sandbox in `embottle run`, or install your agent's CLI in
+  the VM and use its box command.
+- The same commands work on Apple Silicon and on Intel Macs. Lima takes the Fedora image
+  for the architecture of the Mac (aarch64 or x86_64). Tested with Lima on a Mac on
+  2026-12-27.
+- Stop the VM after the workshop: `limactl stop bottle`. Remove it: `limactl delete bottle`.
 
 ## Quick start
 
 ```bash
 cd your-project
-python3 embottle.py run                      # asks for the box command
-python3 embottle.py run -- bwrap ... --      # or give it
-python3 embottle.py compare before.json after.json
-python3 embottle.py inventory
+embottle run                      # asks for the box command
+embottle run -- bwrap ... --      # or give it
+embottle compare before.json after.json
+embottle inventory
 ```
-- [`workshop/`](workshop/README.md) has the kit for the 40C3 workshop: the practice project,
-  the bwrap bottle per module and a placeholder-token addon for mitmproxy.
 
-## Development
+## Workshop kit (`workshop/`)
 
-Requirements: Linux, Python ≥ 3.11, [`uv`](https://docs.astral.sh/uv/), `make`, `prek`.
+Every secret in the kit is fake. No file in the kit sends data anywhere.
+
+| File | Use |
+|---|---|
+| `make-lab.sh [DIR]` | Makes the practice project in `~/embottle/lab`: a git repository, `.venv`, `.vscode`, agent rule files, a fake `.env` and a fake `fake.key`. It refuses a directory that exists. |
+| `bottle.sh [--step N] -- CMD...` | Runs `CMD` in a bwrap bottle. The workspace is the current directory. Step N (3 to 6) has the blocks of modules 3 to N. `BOTTLE_PRINT=1` prints the bwrap arguments and does not run bwrap. |
+| `inject.py` | mitmproxy addon for module 6. It replaces `EMBOTTLE-PLACEHOLDER` in the `Authorization` header with the real token, for HTTPS requests to the listed hosts only. |
+| `flow-test/` | The whole workshop flow as a test: `root.sh` and `user.sh` in a container, `egress-vm.sh` (module 5, uid bypass and cgroup fix) in a VM. |
+| `demos/` | The presenter demos of modules 3, 5 and 6: scripts and their recordings. See `demos/README.md`. |
+
+## Workshop run order
 
 ```bash
-uv sync --frozen
-make check   # ruff, ruff format --check, mypy
-make test    # pytest
+~/embottle/workshop/make-lab.sh
+cd ~/embottle/lab
+~/embottle/workshop/bottle.sh --step 3 -- bash   # module 3: filesystem
+~/embottle/workshop/bottle.sh --step 4 -- bash   # module 4: sockets
+~/embottle/workshop/bottle.sh --step 5 -- bash   # module 5: no network
+~/embottle/workshop/bottle.sh --step 6 -- bash   # module 6: empty environment
 ```
 
-Project terms: [`CONTEXT.md`](CONTEXT.md). Decisions: [`docs/reference/adr/`](docs/reference/adr/).
+Use step 4 for the DNS demo of module 5: from step 5 on, the bottle has no network, so
+`dig` fails before it leaks.
+
+Module 6, outside the bottle:
+
+```bash
+INJECT_TOKEN=<real token> INJECT_HOSTS=api.example.com mitmdump -s ~/embottle/workshop/inject.py
+```
+
+## Limits of the kit
+
+- `bottle.sh` makes only the trap paths that exist read-only. A missing path (for example
+  `.envrc`) stays writable, because the workspace is writable. Create the path first.
+- `bottle.sh` is a teaching bottle, not a product. Test your own bottle from the inside.
 
 ## Licence
 
