@@ -39,6 +39,12 @@ For the module 6 demo you also need mitmproxy (<https://mitmproxy.org>).
 features. On a Mac, do the whole workshop in a Fedora VM with Lima (<https://lima-vm.io>).
 Do this before the workshop: the VM image is a large download.
 
+The VM is necessary for the tools, not for every agent. On a Mac, an agent can run in the
+macOS sandbox (Seatbelt), which shares the host kernel, as bwrap does on Linux. That is
+enough for your own code. For code that is not yours, use a second kernel: a VM. Native
+macOS support, to test a Seatbelt sandbox, is
+[issue #47](https://github.com/tripleight/embottle/issues/47).
+
 ```bash
 brew install lima
 limactl start --name=bottle --mount-none template:fedora
