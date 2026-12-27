@@ -48,8 +48,12 @@ cd ~
 sudo dnf install bubblewrap nftables podman bind-utils git python3
 git clone https://github.com/tripleight/embottle ~/embottle
 echo 'alias embottle="python3 ~/embottle/embottle.py"' >> ~/.bashrc && . ~/.bashrc
+echo 'export XDG_STATE_HOME=$HOME/.embottle-state' >> ~/.bashrc && . ~/.bashrc
 ```
 
+- The `XDG_STATE_HOME` line is for Lima only. In one Lima VM, `embottle run` could not
+  create `~/.local/state` (read-only file system). With this line, `embottle` keeps its
+  run state in `~/.embottle-state`.
 - `--mount-none` is important. Without it, Lima mounts your Mac home directory into the
   VM, and everything in the VM can read your `~/.ssh` and your cloud credentials.
 - Use a VM, not a container (Docker Desktop, OrbStack containers, podman machine

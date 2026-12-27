@@ -434,15 +434,25 @@ def new_run_id() -> str:
 
 def new_run_dir(base: Path) -> tuple[str, Path]:
     """Create the state directory of a new run with mode `0700`. Return its run ID and path."""
-    base.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for _ in range(RUN_ID_TRIES):
-        run_id = new_run_id()
-        run_dir = base / run_id
-        try:
-            run_dir.mkdir(mode=0o700)
-        except FileExistsError:
-            continue
-        return run_id, run_dir
+    try:
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for _ in range(RUN_ID_TRIES):
+            run_id = new_run_id()
+            run_dir = base / run_id
+            try:
+                run_dir.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            return run_id, run_dir
+    except OSError as exc:
+        if exc.errno not in {errno.EROFS, errno.EACCES, errno.EPERM}:
+            raise
+        msg = (
+            f"cannot create the state directory {base}: {exc.strerror};"
+            " set XDG_STATE_HOME to a writable directory,"
+            " for example: export XDG_STATE_HOME=$HOME/.embottle-state"
+        )
+        raise UsageError(msg) from exc
     msg = (
         f"no free run ID under {base} after {RUN_ID_TRIES} tries;"
         " remove run directories that you no longer need"

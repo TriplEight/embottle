@@ -322,6 +322,43 @@ def test_prepare_reports_an_os_error_of_the_state_directory(
     assert "embottle: error: prepare:" in capsys.readouterr().err
 
 
+def test_a_state_directory_without_write_access_gives_the_fix(
+    make_run: MakeRun, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = make_run(marker_probe())
+    locked = Path(os.environ["XDG_STATE_HOME"])
+    locked.mkdir()
+    locked.chmod(0o500)
+    try:
+        assert run.prepare() == 2
+    finally:
+        locked.chmod(0o700)
+    err = capsys.readouterr().err
+    assert f"cannot create the state directory {locked / 'embottle'}" in err
+    assert "set XDG_STATE_HOME to a writable directory" in err
+    assert not (locked / "embottle").exists()
+
+
+@pytest.mark.parametrize("code", [errno.EROFS, errno.EPERM])
+def test_a_read_only_state_directory_gives_the_fix(
+    make_run: MakeRun,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    code: int,
+) -> None:
+    """A read-only mount (seen in a Lima VM) cannot be made in a test: mkdir raises it."""
+    run = make_run(marker_probe())
+
+    def read_only(self: Path, *_: object, **__: object) -> None:
+        raise OSError(code, os.strerror(code), str(self))
+
+    monkeypatch.setattr(Path, "mkdir", read_only)
+    assert run.prepare() == 2
+    err = capsys.readouterr().err
+    assert f"cannot create the state directory {eb.state_home()}: {os.strerror(code)}" in err
+    assert "export XDG_STATE_HOME=$HOME/.embottle-state" in err
+
+
 # --- the state directory -----------------------------------------------------
 
 
