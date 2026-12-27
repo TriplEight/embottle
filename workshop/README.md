@@ -12,8 +12,6 @@ sudo apt install bubblewrap nftables podman uidmap dnsutils git python3
 sudo dnf install bubblewrap nftables podman bind-utils git python3
 # Arch
 sudo pacman -S bubblewrap nftables podman bind git python
-# openSUSE
-sudo zypper install bubblewrap nftables podman bind-utils git python3
 
 git clone https://github.com/tripleight/embottle ~/embottle
 ```
