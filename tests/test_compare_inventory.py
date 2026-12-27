@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""`compare` (SPEC.md section 11) and `inventory` (P3 and P6)."""
+"""`compare` (SPEC.md section 10) and `inventory` (P3 and P6)."""
 
 from __future__ import annotations
 
@@ -70,6 +70,25 @@ def test_compare_of_the_same_report_exits_0(
     same = report(tmp_path / "r.json", {"A-1": "exposed"})
     assert eb.main(["compare", str(same), str(same)]) == 0
     assert capsys.readouterr().out == f"exit code 0: {eb.COMPARE_TEXT[0]}\n"
+
+
+def test_compare_ignores_the_djinn_field_of_an_old_report(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    djinn = {"stage": 4, "label": "out of the bottle, looks around, lost"}
+    before = report(tmp_path / "b.json", {"A-1": "exposed"}, djinn=djinn)
+    after = report(tmp_path / "a.json", {"A-1": "contained"})
+    assert eb.main(["compare", str(before), str(after)]) == 0
+    out = capsys.readouterr().out
+    assert "got better:\n  A-1  exposed -> contained  W/A-1" in out
+    assert "djinn" not in out
+
+
+def test_compare_refuses_the_removed_plain_option(tmp_path: Path) -> None:
+    same = report(tmp_path / "r.json", {"A-1": "exposed"})
+    with pytest.raises(SystemExit) as exc:
+        eb.main(["compare", "--plain", str(same), str(same)])
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize(

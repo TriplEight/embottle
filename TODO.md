@@ -15,7 +15,7 @@ the gap and the spec section.
    - `.envrc` (create in the workspace root) is not a probe: the workspace root is writable
      in every useful bottle, so it is always `exposed`. Decide: probe it as `info`, or modify
      an existing `.envrc` only.
-3. P5 `SCK`: no VPN daemon sockets (SPEC 17, open question 1).
+3. P5 `SCK`: no VPN daemon sockets (SPEC 16, open question 1).
 4. Socket targets that come from the environment (`$SSH_AUTH_SOCK`, `$XDG_RUNTIME_DIR`) are
    read on each side. When the box clears the variable, the box attempt goes to a path that
    does not exist and the result is `contained (hidden)`, also when the socket is still

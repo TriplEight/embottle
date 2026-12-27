@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The result model and rules (SPEC.md section 6) and the exit codes (section 10)."""
+"""The result model and rules (SPEC.md section 6) and the exit codes (section 9)."""
 
 from __future__ import annotations
 

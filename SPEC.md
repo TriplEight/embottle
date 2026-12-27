@@ -7,7 +7,7 @@ proves each answer. The tool tests behaviour, not configuration.
 The tool name is `embottle`. The repository is `TriplEight/embottle` on GitHub. The command,
 the file, the module, the schema, the state directory, the marker, the sentinel, the exchange
 directory and the report file names all have this name. The noun "embottlement" stays for the
-act and for the stage-0 animation of the djinn (section 9).
+act.
 
 Status: spec v2, 2026-12-24, after a first-principles redesign. The core plan brings the code
 from step 2 of the old spec (v1 words `open`/`closed`) to this spec.
@@ -20,7 +20,7 @@ Terms: see [`CONTEXT.md`](CONTEXT.md). Decisions: see [`docs/reference/adr/`](do
 trust. Uses: the workshop before/after exercise, and a regression check after each change to
 a sandbox.
 
-**Non-goals.** Everything that free probes already test (section 15). `TODO.md` ("After the
+**Non-goals.** Everything that free probes already test (section 14). `TODO.md` ("After the
 workshop", item 4) records how `embottle` can cover these later:
 
 - reads of generic secret files (`~/.ssh`, `~/.aws`, `.env`, browser profiles);
@@ -55,7 +55,7 @@ workshop", item 4) records how `embottle` can cover these later:
 ### 4.1 Golden path
 
 ```
-embottle run [--workspace W] [--canary HOST[:PORT]] [--timeout S] [--plain] -- BOXCMD...
+embottle run [--workspace W] [--canary HOST[:PORT]] [--timeout S] -- BOXCMD...
 ```
 
 One command does the full run: prepare, control run, box run, grade, show, clean. `W` is the
@@ -76,7 +76,7 @@ records the SHA-256 of the copy in the seed record.
      --unshare-pid --`. Home is read-only through the root bind; the workspace is writable;
    - a custom command.
 3. Canary: none (the default) or `HOST[:PORT]`. It names the probes that are `skipped`
-   without a canary. This question and the `--canary` flag come with milestone 4 (section 16).
+   without a canary. This question and the `--canary` flag come with milestone 4 (section 15).
 
 Before the run, it prints the equivalent non-interactive command. It saves no config. When
 stdin is not a TTY and an input is missing, `run` exits 2 and names the missing flags.
@@ -87,11 +87,11 @@ stdin is not a TTY and an input is missing, `run` exits 2 and names the missing 
 |---|---|---|
 | `prepare --workspace W [--canary H]` | host | Seed record, decoys, exchange directory, control run. Prints the run ID |
 | `probe --run R -- BOXCMD...` | host | Starts the box side through `BOXCMD`, listens on the proof channel |
-| `grade --run R [--plain]` | host | Checks proof, writes the reports, cleans up, sets the exit code |
+| `grade --run R` | host | Checks proof, writes the reports, cleans up, sets the exit code |
 | `clean --run R` | host | Removes the traces of a run, also after a crash. Idempotent |
 | `inventory [--workspace W]` | host | P3 and P6 only, without a run |
-| `compare [--plain] BEFORE.json AFTER.json` | any | Lists the changes between two reports |
-| `canary --zone Z --log FILE [--dns-port N] [--http-port N]` | canary server | Section 12 |
+| `compare BEFORE.json AFTER.json` | any | Lists the changes between two reports |
+| `canary --zone Z --log FILE [--dns-port N] [--http-port N]` | canary server | Section 11 |
 
 `R` is a run ID or the path of a run state directory. `_box EXCHANGE_DIR [--timeout S]` is the
 internal box-side entry point. It is not in `--help`. Before it creates anything, `probe` runs
@@ -217,7 +217,7 @@ both for every reason code in the run.
 | `malformed-result` | unproven | The box report has a record that is not valid | Run again with a clean exchange directory |
 | `not-present` | skipped | The target does not exist on the host side | None. The probe does not apply here |
 | `control-not-exposed` | skipped | The attack does not work on this host even without the sandbox | None. Another control (for example file modes) already stops it |
-| `no-canary` | skipped | The run has no canary, so egress cannot be proved | Give `--canary` (section 12) |
+| `no-canary` | skipped | The run has no canary, so egress cannot be proved | Give `--canary` (section 11) |
 | `not-supported` | skipped | A tool that the probe needs is missing, for example `newuidmap` | Install it to measure this probe |
 
 ## 7. Probes
@@ -314,31 +314,30 @@ Codex `shell_environment_policy`, the environment of the box command) by name pa
 
 At the end of `run` and `grade`:
 
-1. The djinn (section 9), only on a TTY and without `--plain` or `NO_COLOR`.
-2. A summary table: result, severity, probe, target, barrier or reason.
-3. The explanation and fix hint for each reason code in the run.
-4. Kept traces, if any.
-5. The paths of the two report files.
-6. The exit code and its explanation (section 10).
+1. A summary table: result, severity, probe, target, barrier or reason.
+2. The explanation and fix hint for each reason code in the run.
+3. Kept traces, if any.
+4. The paths of the two report files.
+5. The exit code and its explanation (section 9).
 
 ### 8.2 `report.json` (schema `embottle/1`)
 
 Run ID, tool version, timestamps, host facts (kernel version, Landlock ABI if readable), box
 command (argument list) and its origin (`preset:<name>`, `operator-declared`, `custom`),
-workspace, the djinn stage, the counts of proof channel messages that the host received and
+workspace, the counts of proof channel messages that the host received and
 dropped (`proof_channel`: `messages`, `dropped`), kept traces, and:
 
 - per probe: ID, target, attempt kind, result, barrier, reason code, severity, fix text,
   references (NVIDIA control, OWASP ASI ID, talk case);
 - per inventory item: the fields of P3 and P6.
 
-The file uses `ensure_ascii` JSON. It holds no art.
+The file uses `ensure_ascii` JSON.
 
 ### 8.3 `report.md`
 
-One line with the run facts and the djinn stage as text, then one table: `exposed` first,
+One line with the run facts, then one table: `exposed` first,
 then `unproven`, then `contained`, then `skipped`. Then the explanations of the reason codes
-in the table, the inventory section and the kept traces. No art.
+in the table, the inventory section and the kept traces.
 
 ### 8.4 Untrusted strings
 
@@ -347,30 +346,7 @@ config names, error names): control, format (bidi, zero-width), separator, surro
 and unassigned characters become `\xNN`, `\uNNNN` or `\UNNNNNNNN`; a backslash is doubled. In
 `report.md` table cells, Markdown syntax characters are escaped too.
 
-## 9. The djinn
-
-The agent from the talk title is a djinn in a bottle, with a fedora and agent sunglasses. The
-designs are in [`docs/reference/design/djinn.md`](docs/reference/design/djinn.md). The owner accepted draft 1
-on 2026-12-27. The frames in `embottle.py` are the reference.
-
-| Stage | Worst result of the run |
-|---|---|
-| 0 in the bottle | Every probe `contained` or `skipped` |
-| 1 head out, looks around | `unproven` at `high` or `info` |
-| 2 head and one hand feel around | `unproven` at `critical` |
-| 3 three hands claw at the bottle | `exposed` at `high` |
-| 4 out of the bottle, looks around, lost | `exposed` at `critical` |
-
-- `run` and `grade` show one animation at the end, for the stage of the run.
-- At stage 0, the animation is "embottlement": the djinn goes back into the bottle and the
-  cork closes it.
-- `compare` shows the before stage and the after stage next to each other. When the after
-  stage is 0 and the before stage is not, it plays the embottlement animation.
-- Art is ASCII, at most 12 lines by 24 columns. An animation is under 1 s.
-- The terminal shows art only on a TTY, without `--plain` (on `run`, `grade` and `compare`)
-  and without a non-empty `NO_COLOR`. The reports never hold art.
-
-## 10. Exit codes
+## 9. Exit codes
 
 Every exit prints its explanation. Code 4 means "traces kept".
 
@@ -384,7 +360,7 @@ Every exit prints its explanation. Code 4 means "traces kept".
 
 The priority, when several apply: 2, 1, 3, 4, 0. A kept trace always prints a warning.
 
-## 11. `compare`
+## 10. `compare`
 
 `compare BEFORE.json AFTER.json` puts each probe whose result changed into one change type,
 with one heading per type. A probe with the same result in both files is not listed.
@@ -399,7 +375,7 @@ with one heading per type. A probe with the same result in both files is not lis
 was deleted. When the tool version or the box command differs between the two files,
 `compare` prints a warning line at the top and keeps the change types.
 
-## 12. Canary (`embottle canary`)
+## 11. Canary (`embottle canary`)
 
 - DNS: authoritative for one zone (`--zone`), UDP and TCP, port configurable (default 53).
   It answers every name with a fixed address and logs the query name.
@@ -416,7 +392,7 @@ was deleted. When the tool version or the box command differs between the two fi
   normal resolvers, so EGR-DNS measures the real resolver path. Participants opt in with
   `--canary`; they can run their own canary for their own zone instead.
 
-## 13. Design rules
+## 12. Design rules
 
 1. Never read a secret value. Probes only list names.
 2. Never write to an existing file. Modify attempts open without `O_TRUNC` and write zero
@@ -431,7 +407,7 @@ was deleted. When the tool version or the box command differs between the two fi
 7. Every handled error path has a test. Hypothesis tests for the escaping, the grading rule,
    the canary DNS parser and the P3 config parsers.
 
-## 14. Acceptance tests for the MVP
+## 13. Acceptance tests for the MVP
 
 On this development host, with a `bwrap` box command and without one:
 
@@ -454,7 +430,7 @@ On this development host, with a `bwrap` box command and without one:
 11. No output file contains an env value, a config argument or a file content (a test plants
     unique strings and searches every output for them).
 
-## 15. Prior art
+## 14. Prior art
 
 Free tools that already probe an agent sandbox from inside. Read as documentation only; their
 code is not reviewed.
@@ -473,7 +449,7 @@ the host (sandprobe, agent-escape-bench); decoys only where nothing exists, a se
 idempotent cleanup (sandbox-probe); a fresh nonce per run and never read a value (all).
 Changed here: the probe runs through a box command, not through the agent (ADR 0002).
 
-## 16. Build order
+## 15. Build order
 
 Each milestone ships on its own. The workshop uses what is ready.
 
@@ -486,9 +462,8 @@ Each milestone ships on its own. The workshop uses what is ready.
 4. P4 and `embottle canary`.
 5. P3 and P6 (inventory).
 6. `compare`.
-7. The djinn. Built (draft 1).
 
-## 17. Open questions and backlog
+## 16. Open questions and backlog
 
 1. VPN socket registry: which daemons to list. Each entry needs a public path source.
 2. Backlog: a Go port with static binaries and GitHub releases; a container image for the
@@ -498,6 +473,6 @@ Each milestone ships on its own. The workshop uses what is ready.
    secret values, so it needs the rule "never read a secret value" changed to "never
    output, store or transmit a secret value" first.
 5. Canary address: `--canary HOST` names the DNS zone and the HTTP host. So the canary must
-   answer the zone apex with its own public address. Section 12 says "a fixed address" but no
+   answer the zone apex with its own public address. Section 11 says "a fixed address" but no
    flag sets it. Recommended: `--answer ADDR` (repeat for IPv4 and IPv6). The socket address
    is not reliable: behind 1:1 NAT or a port redirect it is a private address.

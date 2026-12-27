@@ -78,10 +78,6 @@ _Avoid_: n/a, excluded, ignored
 A short fixed token that explains an unproven or skipped result, for example `twin-failed`.
 Each reason code has a fixed explanation and a fix hint.
 
-**Djinn stage**:
-The picture that shows how far out of the bottle the djinn (the agent) is. It follows the
-worst result so far.
-
 ## Traces
 
 **Marker**:
