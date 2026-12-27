@@ -10,6 +10,16 @@ dnf install -y -q bubblewrap git python3 bind-utils tcpdump sudo procps-ng \
     nodejs-npm openssl uv util-linux shadow-utils
 id tester >/dev/null 2>&1 || useradd --create-home tester
 echo "tester ALL=(ALL) NOPASSWD: ALL" >/etc/sudoers.d/tester
+# dns-leak.sh needs sudo. Stop here with the PAM facts if sudo does not work for the user.
+if ! su - tester -c "sudo -n true"; then
+    echo "root.sh: sudo does not work for tester. Facts:" >&2
+    stat -c '%a %U %n' /etc/shadow "$(command -v sudo)" /usr/sbin/unix_chkpwd >&2
+    getent shadow tester | cut -d: -f1,3- >&2
+    grep -H '^[^#]*account' /etc/pam.d/sudo /etc/pam.d/system-auth >&2
+    ls -d /sys/fs/selinux >&2 || true
+    findmnt -no OPTIONS / >&2
+    exit 1
+fi
 cp -r "$src" /home/tester/embottle
 chown -R tester: /home/tester/embottle
 su - tester -c "bash ~/embottle/workshop/demos/ci/check.sh"

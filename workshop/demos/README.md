@@ -28,9 +28,8 @@ script yourself after the workshop. Linux only (on a Mac, run them in the VM, se
 ## CI
 
 `.github/workflows/demos.yml` runs each demo and checks its output with
-`workshop/demos/ci/check.sh`: in a Fedora container on Linux x86_64 and arm64, and in a
-Fedora VM with Lima on an Intel Mac (best effort, the job may fail without a defect).
-Run the same check on your machine, in a privileged Fedora container:
+`workshop/demos/ci/check.sh`, in a Fedora container on Linux x86_64 and arm64. CI has no
+macOS job; the Lima path (`../../README.md`, macOS section) is tested by hand. Run the same check on your machine, in a privileged Fedora container:
 
 ```bash
 podman run --rm --privileged -v "$PWD:/src:ro,Z" registry.fedoraproject.org/fedora:41 \
