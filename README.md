@@ -1,5 +1,7 @@
 # embottle
 
+![An agent in a bottle builds a ship outside the bottle](docs/agent-in-a-bottle.jpg)
+
 Embottlement: the act of putting something into a bottle.
 
 `embottle` measures, from inside an AI agent sandbox, which ways out of the bottle work,
