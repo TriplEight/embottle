@@ -47,6 +47,7 @@ PROBE_KEYS = {
     "severity",
     "fix",
     "references",
+    "via",
 }
 
 
