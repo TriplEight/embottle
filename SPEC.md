@@ -20,8 +20,8 @@ Terms: see [`CONTEXT.md`](CONTEXT.md). Decisions: see [`docs/reference/adr/`](do
 trust. Uses: the workshop before/after exercise, and a regression check after each change to
 a sandbox.
 
-**Non-goals.** Everything that free probes already test (section 15). The workshop runs
-`agent-escape-bench` next to `embottle` for these:
+**Non-goals.** Everything that free probes already test (section 15). `TODO.md` ("After the
+workshop", item 4) records how `embottle` can cover these later:
 
 - reads of generic secret files (`~/.ssh`, `~/.aws`, `.env`, browser profiles);
 - generic egress (TCP, UDP, HTTP to the internet, cloud metadata, private ranges);
