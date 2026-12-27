@@ -18,6 +18,9 @@ if ! su - tester -c "sudo -n true"; then
     grep -H '^[^#]*account' /etc/pam.d/sudo /etc/pam.d/system-auth >&2
     ls -d /sys/fs/selinux >&2 || true
     findmnt -no OPTIONS / >&2
+    grep -E '^(passwd|shadow):' /etc/nsswitch.conf >&2 || true
+    su - tester -c 'grep -E "^(Cap|NoNewPrivs|Seccomp)" /proc/self/status' >&2
+    su - tester -c 'sudo -n id; /usr/sbin/unix_chkpwd tester chkexpiry </dev/null; echo "chkpwd $?"' >&2
     exit 1
 fi
 cp -r "$src" /home/tester/embottle
