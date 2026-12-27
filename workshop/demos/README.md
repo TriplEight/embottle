@@ -28,7 +28,9 @@ script yourself after the workshop. Linux only (on a Mac, run them in the VM, se
 ## What the scripts touch
 
 - `/tmp/demo-lab` and `/tmp/demo-probe` (new practice projects from `make-lab.sh`),
-  `/tmp/escaped` and `/tmp/demo-npm`. Each run removes them first.
+  `/tmp/escaped` and `/tmp/demo-npm`. Each run removes them first with `clean.sh`. Run
+  `workshop/demos/clean.sh` after the last demo to remove them. It uses `trash` when
+  trash-cli is installed, else `rm`.
 - `probe.sh` runs the probe once without a bottle. That run writes markers into your agent
   config directories in your home directory. `embottle` removes each marker after the test.
 - `npm-secret.sh` listens on 127.0.0.1 only: port 18080 (the attacker), 18443 (the approved

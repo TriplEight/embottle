@@ -7,11 +7,8 @@
 # The run without a bottle writes markers into your home directory; embottle removes them.
 set -euo pipefail
 
-# trash-cli is not installed everywhere. Only the fixed demo path below is removed.
-# git objects are read-only: chmod first, or rm asks about each file.
-remove() { if command -v trash >/dev/null; then trash -- "$@"; else chmod -R u+w -- "$@" && rm -r -- "$@"; fi; }
-
 kit=${KIT:-$(cd "$(dirname "$0")/.." && pwd)}
+here=$(cd "$(dirname "$0")" && pwd)
 lab=/tmp/demo-probe
 
 # asciinema --idle-time-limit 2 cuts every pause to 2 s, so the pace comes from output:
@@ -38,7 +35,7 @@ embottle() { python3 "$kit/../embottle.py" "$@"; }
 # shellcheck disable=SC2012
 newest() { ls -t embottle-*.json | head -1; }
 
-[[ -e $lab ]] && remove "$lab"
+"$here/clean.sh"
 "$kit/make-lab.sh" "$lab" >/dev/null
 cd "$lab"
 export PATH="$kit:$PATH"
