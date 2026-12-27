@@ -13,6 +13,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -193,6 +194,52 @@ def test_a_read_only_descriptor_is_not_a_write(make_run: MakeRun) -> None:
     assert run.cli("probe") == 0
     record = proof_of(run)["probes"]["TST-MOD"]["attempt"]
     assert (record["write"], record["target_match"]) == (False, True)
+
+
+@pytest.fixture
+def bound_socket(short_tmp: Path) -> Iterator[tuple[Path, Path]]:
+    """A listening socket bound at `real/s`, and `link`, a symlink to `real`.
+
+    As `/var/run` -> `/run`: systemd binds `/run/libvirt/libvirt-sock`, and the probe
+    connects to `/var/run/libvirt/libvirt-sock`.
+    """
+    base = Path(tempfile.mkdtemp(dir=short_tmp))  # short_tmp is one directory per session
+    (base / "real").mkdir()
+    (base / "link").symlink_to("real")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+        server.bind(os.fspath(base / "real" / "s"))
+        server.listen()
+        yield base / "real" / "s", base / "link" / "s"
+
+
+def inspect_connection(path: Path, target: Path) -> dict[str, Any]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.connect(os.fspath(path))
+        return eb.inspect_descriptor(client.fileno(), target)
+
+
+def test_a_socket_reached_through_a_symlinked_directory_matches_its_target(
+    bound_socket: tuple[Path, Path],
+) -> None:
+    real, link = bound_socket
+    record = inspect_connection(link, link)
+    assert (record["kind"], record["peer"], record["target_match"]) == ("socket", str(real), True)
+
+
+def test_a_socket_bound_elsewhere_does_not_match_the_target(
+    bound_socket: tuple[Path, Path],
+) -> None:
+    real, _ = bound_socket
+    other = real.parent.parent / "other"
+    other.mkdir()
+    assert inspect_connection(real, other / "s")["target_match"] is False
+
+
+def test_a_socket_does_not_match_a_target_that_does_not_exist(
+    bound_socket: tuple[Path, Path],
+) -> None:
+    real, _ = bound_socket
+    assert inspect_connection(real, real.parent.parent / "gone" / "s")["target_match"] is False
 
 
 def test_a_denied_open_sends_nothing_and_reports_the_error(make_run: MakeRun) -> None:
