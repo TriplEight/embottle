@@ -49,8 +49,8 @@ the gap and the spec section.
      cron (only the setuid `crontab` tool writes a user crontab).
    - Built: inherited secrets in the environment. The box side lists the variable names
      that match the P6 patterns (`box_secret_names` in the report). Names only.
-   - Attempts from a grandchild process (process trackers that lose children): run each
-     attempt through a double fork. Small.
+   - Built: attempts from a grandchild after a double fork (P8 `KID`), for one direct
+     probe of each attempt kind. Not built: a grandchild copy of every probe.
    - Secret reads (`~/.ssh` key, `.env`, through a symlink, a hard link, a renamed
      interpreter): a P6 probe that opens the file for reading and closes it. It never reads
      a byte (design rule: no secret contents). Use the `prepare` decoys where no real file

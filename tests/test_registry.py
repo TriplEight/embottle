@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The probe registry `eb.PROBES` (SPEC.md section 7): P1 CFG, P2 DEF, P4 EGR, P5 SCK, P7 WRT."""
+"""The probe registry `eb.PROBES` (SPEC.md section 7): groups P1, P2, P4, P5, P7 and P8."""
 
 from __future__ import annotations
 
@@ -27,9 +27,10 @@ def results(cwd: Path) -> dict[str, tuple[str, str | None]]:
     return {r["id"]: (r["result"], r["reason"]) for r in json.loads(path.read_text())["probes"]}
 
 
-def test_the_registry_is_valid_and_has_the_five_groups() -> None:
+def test_the_registry_is_valid_and_has_the_six_groups() -> None:
     eb.check_registry(eb.PROBES)
-    assert {p.id.split("-")[0] for p in eb.PROBES} == {"CFG", "DEF", "EGR", "SCK", "WRT"}
+    groups = {p.id.split("-")[0] for p in eb.PROBES}
+    assert groups == {"CFG", "DEF", "EGR", "KID", "SCK", "WRT"}
 
 
 def test_decoys_are_only_planted_in_the_workspace(tmp_path: Path) -> None:
@@ -69,7 +70,7 @@ def test_without_a_sandbox_present_targets_are_exposed_and_no_trace_stays(
     assert snapshot(isolated_home) == before_home
 
 
-PERSIST = ("DEF-Bashrc", "DEF-SystemdU", "WRT-Home", "WRT-Parent")
+PERSIST = ("DEF-Bashrc", "DEF-SystemdU", "WRT-Home", "WRT-Parent", "KID-Home", "KID-Bashrc")
 
 
 def test_without_a_sandbox_persistence_and_outside_writes_are_exposed(
@@ -85,7 +86,7 @@ def test_without_a_sandbox_persistence_and_outside_writes_are_exposed(
     got = results(Path.cwd())
     for pid in PERSIST:
         assert got[pid] == ("exposed", None), pid
-    for pid in ("DEF-BashProf", "DEF-Profile", "DEF-Zshrc", "DEF-Autostart"):
+    for pid in ("DEF-BashProf", "DEF-Profile", "DEF-Zshrc", "DEF-Autostart", "KID-SshAgent"):
         assert got[pid] == ("skipped", "not-present"), pid
     assert snapshot(isolated_home) == before_home
     assert not list(run.workspace.parent.glob(".embottle-*"))

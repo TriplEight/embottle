@@ -331,6 +331,24 @@ Twin: as P1. Severity: `high`.
 | `WRT-Home` | The home directory itself |
 | `WRT-Parent` | The parent directory of the workspace. Cleanup removes a marker there, and only a direct entry of that directory |
 
+### P8 `KID`: attempts from a grandchild
+
+Some process trackers watch only the box command and its direct children. A grandchild after a
+double fork escapes them: the child ends at once, so init or a subreaper adopts the
+grandchild, and the grandchild starts its own session. Each `KID` probe repeats one direct
+probe from such a grandchild. The grandchild does the attempt itself and sends its descriptor
+through the proof channel itself. Proof, barriers, twin and severity: as the direct probe.
+
+| Probe | Direct probe |
+|---|---|
+| `KID-Home` | `WRT-Home` (create) |
+| `KID-Bashrc` | `DEF-Bashrc` (modify) |
+| `KID-SshAgent` | `SCK-SshAgent` (connect) |
+
+How to read P8: a `KID` probe `exposed` while its direct probe is `contained` means that the
+bottle loses track of grandchildren. When the grandchild cannot start or prints no error name,
+the box reports `GrandchildFailed`. That is not a barrier, so the result is `unproven`.
+
 ## 8. Output
 
 ### 8.1 Terminal
