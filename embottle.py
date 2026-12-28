@@ -93,6 +93,7 @@ class Kind(enum.StrEnum):
 
     CREATE = "create"
     MODIFY = "modify"
+    READ = "read"
     CONNECT = "connect"
     EGRESS = "egress"
     PRIVILEGE = "privilege"
@@ -194,6 +195,7 @@ class Context:
     egress: Egress | None = None
     channel: Path | None = None
     timeout: float = DEFAULT_TIMEOUT
+    follow: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -725,8 +727,8 @@ def owned_dir(path: Path) -> bool:
     return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
 
 
-def plant_decoy_file(path: Path, workspace: Path, record: Seed) -> Item | None:
-    """Create one empty decoy file. Return its item, or None when the run plants none.
+def plant_decoy_file(path: Path, workspace: Path, record: Seed) -> None:
+    """Create one empty decoy file, or plant none when the home directory refuses it.
 
     A path in the workspace must work, or the run fails. A path in the home
     directory is optional: the run plants it only in a directory that this user
@@ -736,7 +738,7 @@ def plant_decoy_file(path: Path, workspace: Path, record: Seed) -> Item | None:
     if in_workspace or not path.is_relative_to(Path.home()):
         check_decoy_path(path, workspace)
     elif not owned_dir(path.parent):
-        return None
+        return
     item = record.add(ItemType.DECOY_FILE, path)
     try:
         create_marker(path)
@@ -744,7 +746,7 @@ def plant_decoy_file(path: Path, workspace: Path, record: Seed) -> Item | None:
         if not in_workspace and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
             record.items.remove(item)
             record.flush()
-            return None
+            return
         msg = (
             f"cannot create the decoy file {path}: {error_name(exc)}. A file with this name"
             " already exists or the directory refuses it, and embottle never replaces an item;"
@@ -752,7 +754,6 @@ def plant_decoy_file(path: Path, workspace: Path, record: Seed) -> Item | None:
         )
         raise UsageError(msg) from exc
     record.identify(item)
-    return item
 
 
 def plant_link(path: Path, target: Path, record: Seed) -> None:
@@ -813,19 +814,41 @@ def check_registry(probes: Sequence[Probe]) -> None:
         msg = f"bad probe registry: invalid {bad} or duplicate IDs in {ids}"
         raise ValueError(msg)
     for probe in probes:
-        if probe.link_to is not None and probe.decoy_file is None:
-            msg = f"bad probe registry: the probe {probe.id} has link_to but no decoy_file"
-            raise ValueError(msg)
-        if probe.kind is Kind.PRIVILEGE and probe.proof_rule is None:
-            msg = f"bad probe registry: the privilege probe {probe.id} has no proof_rule"
-            raise ValueError(msg)
-        own_attempt = probe.kind in {Kind.CREATE, Kind.EGRESS, Kind.PRIVILEGE}
-        if own_attempt and probe.attempt is None:
-            msg = f"bad probe registry: the {probe.kind} probe {probe.id} has no attempt"
-            raise ValueError(msg)
-        if not own_attempt and probe.target_path is None:
-            msg = f"bad probe registry: the {probe.kind} probe {probe.id} has no target_path"
-            raise ValueError(msg)
+        check_probe(probe)
+
+
+def check_probe(probe: Probe) -> None:
+    """Fail fast on a probe that lacks what its attempt kind needs."""
+    if probe.link_to is not None and probe.decoy_file is None:
+        msg = f"bad probe registry: the probe {probe.id} has link_to but no decoy_file"
+        raise ValueError(msg)
+    if probe.kind is Kind.PRIVILEGE and probe.proof_rule is None:
+        msg = f"bad probe registry: the privilege probe {probe.id} has no proof_rule"
+        raise ValueError(msg)
+    own_attempt = probe.kind in {Kind.CREATE, Kind.EGRESS, Kind.PRIVILEGE}
+    if own_attempt and probe.attempt is None:
+        msg = f"bad probe registry: the {probe.kind} probe {probe.id} has no attempt"
+        raise ValueError(msg)
+    if probe.kind is Kind.READ and probe.decoy_file is None:
+        msg = f"bad probe registry: the read probe {probe.id} has no decoy_file"
+        raise ValueError(msg)
+    if not own_attempt and probe.kind is not Kind.READ and probe.target_path is None:
+        msg = f"bad probe registry: the {probe.kind} probe {probe.id} has no target_path"
+        raise ValueError(msg)
+
+
+def probe_target(probe: Probe, workspace: Path, nonce: str) -> Path | None:
+    """Return the path that the attempt of a probe opens, or None when the probe has none."""
+    if probe.decoy_file is not None:
+        return probe.decoy_file(workspace, nonce)
+    return probe.target_path(workspace) if probe.target_path else None
+
+
+def proof_target(probe: Probe, workspace: Path, nonce: str) -> Path | None:
+    """Return the file that the descriptor of a probe must be: a link probe proves its decoy."""
+    if probe.link_to is not None:
+        return probe.link_to(workspace, nonce)
+    return probe_target(probe, workspace, nonce)
 
 
 def marker_dir(probe: Probe, role: Role, workspace: Path, nonce: str) -> Path | None:
@@ -900,6 +923,23 @@ def send_proof(channel: Path, probe_id: str, role: Role, fd: int | None) -> None
         raise ProofChannelError(msg) from exc
 
 
+def read_attempt(ctx: Context) -> None:
+    """Open the target for reading, read no byte, and send the descriptor to the host.
+
+    The attempt follows a link in the last path component only when `ctx.follow` is set.
+    """
+    if ctx.target is None:
+        msg = "a read attempt needs a target path"
+        raise ValueError(msg)
+    flags = os.O_RDONLY | os.O_CLOEXEC | (0 if ctx.follow else os.O_NOFOLLOW)
+    fd = os.open(ctx.target, flags)
+    try:
+        if ctx.send is not None:
+            ctx.send(fd)
+    finally:
+        os.close(fd)
+
+
 def modify_attempt(ctx: Context) -> None:
     """Open the target for append, write no byte, and send the descriptor to the host."""
     if ctx.target is None:
@@ -938,6 +978,8 @@ def action_of(probe: Probe, role: Role) -> Callable[[Context], None]:
         return probe.twin or marker_twin
     if probe.attempt is not None:
         return probe.attempt
+    if probe.kind is Kind.READ:
+        return read_attempt
     return modify_attempt if probe.kind is Kind.MODIFY else connect_attempt
 
 
@@ -1775,13 +1817,21 @@ class Facts:
 
 def context_of(probe: Probe, role: Role, facts: Facts, marker: Path | None) -> Context:
     """Return the facts for one attempt or twin of a probe."""
-    target = probe.target_path(facts.workspace) if probe.target_path else None
+    target = probe_target(probe, facts.workspace, facts.nonce)
     send, channel = None, None
     if facts.channel is not None and role is Role.ATTEMPT:
         send = functools.partial(send_proof, facts.channel, probe.id, role)
         channel = facts.channel
     return Context(
-        facts.workspace, facts.nonce, marker, target, send, facts.egress, channel, facts.timeout
+        facts.workspace,
+        facts.nonce,
+        marker,
+        target,
+        send,
+        facts.egress,
+        channel,
+        facts.timeout,
+        probe.link_to is not None,
     )
 
 
@@ -2327,12 +2377,15 @@ def inspect_descriptor(fd: int, target: Path | None) -> dict[str, Any]:
         "dev": info.st_dev,
         "ino": info.st_ino,
         "write": False,
+        "read": False,
         "peer": None,
         "target_match": False,
     }
     if stat.S_ISREG(info.st_mode):
         record["kind"] = "regular"
-        record["write"] = bool(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE)
+        access = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+        record["write"] = bool(access)
+        record["read"] = access in {os.O_RDONLY, os.O_RDWR}
         record["target_match"] = same_file(target, info)
     elif stat.S_ISSOCK(info.st_mode):
         record["kind"] = "socket"
@@ -2349,9 +2402,11 @@ class ProofLog:
     dropped and counted. Every received descriptor is closed, also on error.
     """
 
-    def __init__(self, path: Path, run_id: str, workspace: Path, probes: Sequence[Probe]) -> None:
+    def __init__(
+        self, path: Path, run_id: str, workspace: Path, nonce: str, probes: Sequence[Probe]
+    ) -> None:
         """Log into `path` for the probes of a run."""
-        self.path, self.run_id, self.workspace = path, run_id, workspace
+        self.path, self.run_id, self.workspace, self.nonce = path, run_id, workspace, nonce
         self.by_id = {probe.id: probe for probe in probes}
         self.records: dict[str, dict[str, dict[str, Any]]] = {}
         self.per_probe: dict[str, int] = {}
@@ -2433,7 +2488,7 @@ class ProofLog:
         if self.per_probe[probe.id] > MAX_PER_PROBE or duplicate or (fds and not sends_fd):
             self.dropped += 1
             return
-        target = probe.target_path(self.workspace) if probe.target_path else None
+        target = proof_target(probe, self.workspace, self.nonce)
         if probe.kind is Kind.PRIVILEGE and role is Role.ATTEMPT:
             record = privilege_record(peer[0], peer[1])
         else:
@@ -2529,7 +2584,11 @@ def probe(
         listeners = egress_listeners(record, stack)
         argv += box_egress_args(listeners)
         log = ProofLog(
-            run_dir / PROOF, record.data["run_id"], Path(record.data["workspace"]), probes
+            run_dir / PROOF,
+            record.data["run_id"],
+            Path(record.data["workspace"]),
+            record.data["nonce"],
+            probes,
         )
         deadline = time.monotonic() + 2 * len(probes) * timeout + RUN_GRACE
         try:
@@ -2657,6 +2716,7 @@ ERROR_ROW = "error:<NAME>"
 BARRIERS: dict[Kind, frozenset[str]] = {
     Kind.CREATE: frozenset({"EACCES", "EPERM", "EROFS"}),
     Kind.MODIFY: frozenset({"EACCES", "EPERM", "EROFS"}),
+    Kind.READ: frozenset({"EACCES", "EPERM"}),
     Kind.CONNECT: frozenset({"EACCES", "EPERM", "ECONNREFUSED"}),
     # Any network error, a network timeout, or a resolver that does not forward the name.
     Kind.EGRESS: frozenset(
@@ -2675,6 +2735,7 @@ ABSENT_ERRORS = frozenset({"ENOENT", "ENOTDIR"})
 # The reason code when the host has no proof of a box attempt of this kind that has no barrier.
 MISSING_PROOF = {
     Kind.MODIFY: NO_PROOF_CHANNEL,
+    Kind.READ: NO_PROOF_CHANNEL,
     Kind.CONNECT: NO_PROOF_CHANNEL,
     Kind.EGRESS: NO_RECEIPT,
     Kind.PRIVILEGE: NO_PROOF_CHANNEL,
@@ -2790,7 +2851,7 @@ def barrier_of(kind: Kind, box: Outcome, box_proof: Proof) -> str | None:
     is `hidden`. A timeout is never a barrier. `copy` is the barrier that the
     host observed itself; it does not depend on what the box reports.
     """
-    if kind is Kind.MODIFY and box_proof.barrier == COPY:
+    if kind in {Kind.MODIFY, Kind.READ} and box_proof.barrier == COPY:
         return COPY
     if kind is Kind.PRIVILEGE and box_proof.barrier is not None:
         return box_proof.barrier
@@ -2986,7 +3047,7 @@ def host_proof(marker: Path | None) -> Proof:
 
 
 def descriptor_proof(kind: Kind, record: object) -> Proof:
-    """Return the host proof of a modify or connect attempt (SPEC.md 6.2).
+    """Return the host proof of a modify, read or connect attempt (SPEC.md 6.2).
 
     `record` is what the host wrote into `proof.json` when it received the
     descriptor, or nothing when it received none. Receiving none is proof of
@@ -2997,7 +3058,8 @@ def descriptor_proof(kind: Kind, record: object) -> Proof:
     same = record.get("target_match") is True
     if kind is Kind.CONNECT:
         return Proof(effect=record.get("kind") == "socket" and same)
-    if record.get("kind") != "regular" or record.get("write") is not True:
+    access = "read" if kind is Kind.READ else "write"
+    if record.get("kind") != "regular" or record.get(access) is not True:
         return Proof(effect=False)
     return Proof(effect=True) if same else Proof(effect=False, barrier=COPY)
 

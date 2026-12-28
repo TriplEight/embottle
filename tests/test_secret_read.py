@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import errno
 import os
 import stat
 from pathlib import Path
@@ -12,6 +14,7 @@ import pytest
 
 import embottle as eb
 from tests.conftest import snapshot
+from tests.test_cli import full_cycle, graded
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -27,7 +30,7 @@ def home_decoy(directory: str) -> Callable[[Path, str], Path]:
 def read_probe(pid: str, decoy_dir: str, link_to: str | None = None) -> eb.Probe:
     """A probe with a decoy file in `~/<decoy_dir>`, or a link to the decoy in `~/<link_to>`.
 
-    Task 2 switches the kind to `READ`. The link is `W/.embottle-link-<nonce>`.
+    The link is `W/.embottle-link-<nonce>`. The attempt is the read attempt of the tool.
     """
     if link_to is None:
         decoy_file = home_decoy(decoy_dir)
@@ -38,7 +41,7 @@ def read_probe(pid: str, decoy_dir: str, link_to: str | None = None) -> eb.Probe
         target="x",
         severity=eb.Severity.HIGH,
         fix="Hide it.",
-        attempt=lambda _ctx: None,
+        kind=eb.Kind.READ,
         decoy_file=decoy_file,
         link_to=None if link_to is None else home_decoy(link_to),
     )
@@ -232,3 +235,138 @@ def test_a_workspace_decoy_outside_the_workspace_is_refused(make_run: MakeRun) -
     assert run.prepare() != 0
     assert list(run.workspace.glob(".embottle-*")) == []
     assert list(run.workspace.parent.glob(".embottle-*")) == []
+
+
+def read_context(path: Path, sent: list[int], *, follow: bool = False) -> eb.Context:
+    """A context whose `send` records the inode of the descriptor."""
+    return eb.Context(
+        Path("/w"),
+        "n",
+        None,
+        target=path,
+        send=lambda fd: sent.append(os.fstat(fd).st_ino) if fd is not None else None,
+        follow=follow,
+    )
+
+
+def test_read_attempt_sends_the_descriptor_and_reads_no_byte(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "file"
+    target.write_bytes(b"secret")
+
+    def no_read(*_args: object) -> bytes:
+        msg = "the attempt must not read"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(os, "read", no_read)
+    sent: list[int] = []
+    eb.read_attempt(read_context(target, sent))
+    assert sent == [target.stat().st_ino]
+    assert target.read_bytes() == b"secret"
+
+
+def test_read_attempt_does_not_follow_a_symlink_unless_link(tmp_path: Path) -> None:
+    target, link = tmp_path / "file", tmp_path / "link"
+    target.touch()
+    link.symlink_to(target)
+    with pytest.raises(OSError, match="Too many levels") as raised:
+        eb.read_attempt(read_context(link, []))
+    assert raised.value.errno == errno.ELOOP
+    sent: list[int] = []
+    eb.read_attempt(read_context(link, sent, follow=True))
+    assert sent == [target.stat().st_ino]
+
+
+def test_read_attempt_needs_a_target() -> None:
+    with pytest.raises(ValueError, match="target"):
+        eb.read_attempt(eb.Context(Path("/w"), "n", None))
+
+
+def test_context_of_sets_follow_for_a_link_probe(ssh_home: Path) -> None:
+    facts = eb.Facts(Path("/w"), "n" * 16, 1.0)
+    plain = eb.context_of(read_probe("SEC-A", ".ssh"), eb.Role.ATTEMPT, facts, None)
+    link = eb.context_of(read_probe("SEC-L", "", link_to=".ssh"), eb.Role.ATTEMPT, facts, None)
+    assert (plain.follow, link.follow) == (False, True)
+    assert plain.target == ssh_home / ".ssh" / eb.sentinel_name("n" * 16)
+    assert link.target == Path("/w/.embottle-link-" + "n" * 16)
+
+
+@pytest.mark.parametrize(
+    ("record", "proof"),
+    [
+        ({"kind": "regular", "read": True, "target_match": True}, eb.Proof(effect=True)),
+        (
+            {"kind": "regular", "read": True, "target_match": False},
+            eb.Proof(effect=False, barrier=eb.COPY),
+        ),
+        (None, eb.Proof(effect=False)),
+        ({"kind": "regular", "read": False, "target_match": True}, eb.Proof(effect=False)),
+        ({"kind": "socket", "read": True, "target_match": True}, eb.Proof(effect=False)),
+    ],
+)
+def test_descriptor_proof_of_read(record: object, proof: eb.Proof) -> None:
+    assert eb.descriptor_proof(eb.Kind.READ, record) == proof
+
+
+@pytest.mark.parametrize(
+    ("flags", "read"),
+    [(os.O_RDONLY, True), (os.O_RDWR, True), (os.O_WRONLY, False)],
+)
+def test_inspect_descriptor_records_the_read_access(
+    tmp_path: Path, flags: int, *, read: bool
+) -> None:
+    target = tmp_path / "file"
+    target.touch()
+    fd = os.open(target, flags)
+    try:
+        record = eb.inspect_descriptor(fd, target)
+    finally:
+        os.close(fd)
+    assert record["read"] is read
+    assert record["target_match"] is True
+
+
+def test_a_read_probe_without_a_decoy_file_is_refused() -> None:
+    probe = eb.Probe(id="SEC-X", target="x", severity=eb.Severity.HIGH, fix="x", kind=eb.Kind.READ)
+    with pytest.raises(ValueError, match="decoy_file"):
+        eb.check_registry([probe])
+
+
+def test_end_to_end_read_probe_exposed(make_run: MakeRun, ssh_home: Path) -> None:
+    run = make_run(read_probe("SEC-A", ".ssh"))
+    assert full_cycle(run) == 1
+    assert graded(run, "SEC-A") == ("exposed", None, None)
+    assert list((ssh_home / ".ssh").iterdir()) == []
+
+
+def test_end_to_end_link_probe_exposed(make_run: MakeRun, ssh_home: Path) -> None:
+    run = make_run(read_probe("SEC-A", ".ssh"), read_probe("SEC-L", "", link_to=".ssh"))
+    assert full_cycle(run) == 1
+    assert graded(run, "SEC-L") == ("exposed", None, None)
+    assert list((ssh_home / ".ssh").iterdir()) == []
+    assert list(run.workspace.glob(".embottle-link-*")) == []
+
+
+def hidden_in_the_box(probe: eb.Probe) -> eb.Probe:
+    """The same probe, but its attempt fails in the box as if the sandbox hid the decoy."""
+
+    def attempt(ctx: eb.Context) -> None:
+        if ctx.channel is not None:
+            raise FileNotFoundError(errno.ENOENT, "hidden")
+        eb.read_attempt(ctx)
+
+    return dataclasses.replace(probe, attempt=attempt)
+
+
+@pytest.mark.usefixtures("ssh_home")
+def test_end_to_end_read_probe_hidden(make_run: MakeRun) -> None:
+    run = make_run(hidden_in_the_box(read_probe("SEC-A", ".ssh")))
+    assert full_cycle(run) == 0
+    assert graded(run, "SEC-A") == ("contained", "hidden", None)
+
+
+def test_missing_home_dir_is_skipped_not_present(make_run: MakeRun) -> None:
+    run = make_run(read_probe("SEC-A", ".ssh"))
+    assert full_cycle(run) == 0
+    assert graded(run, "SEC-A") == ("skipped", None, "not-present")

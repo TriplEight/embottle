@@ -122,6 +122,7 @@ def test_create_modify_and_connect_probes_leave_host_proof(make_run: MakeRun) ->
         "dev": info.st_dev,
         "ino": info.st_ino,
         "write": True,
+        "read": False,
         "peer": None,
         "target_match": True,
     }
@@ -319,7 +320,7 @@ def test_probe_warns_when_the_box_wrote_no_report(
 def log(tmp_path: Path) -> eb.ProofLog:
     (tmp_path / "cfg").write_text("a")
     probes = [marker_probe(), MODIFY, connect_probe()]
-    return eb.ProofLog(tmp_path / eb.PROOF, RUN_ID, tmp_path, probes)
+    return eb.ProofLog(tmp_path / eb.PROOF, RUN_ID, tmp_path, "0" * 16, probes)
 
 
 def deliver(log: eb.ProofLog, payload: bytes, fds: Sequence[int] = ()) -> None:
