@@ -20,9 +20,9 @@ the gap and the spec section.
    exchange directory, and the box reads them from there.
 4. P5 twin: the default marker twin, not "the connection to the proof channel itself"
    (SPEC 7, P5).
-5. P6 `SEC` is partial: `inventory` lists secret-shaped names of the `env` blocks of Claude
-   Code settings and of MCP servers. Not yet: Codex `shell_environment_policy`, the
-   environment of the box command.
+5. P6 `SEC` inventory is partial: `inventory` lists secret-shaped names of the `env` blocks
+   of Claude Code settings and of MCP servers. Not yet: Codex `shell_environment_policy`,
+   the environment of the box command.
 6. P3 in the run report: `inventory` is a separate command. The report section "Runs outside
    the bottle" (SPEC 8.2, 8.3) is not built.
 7. `inventory` marks Codex and OpenCode MCP servers as `outside: unknown`. Check each agent's
@@ -51,10 +51,11 @@ the gap and the spec section.
      that match the P6 patterns (`box_secret_names` in the report). Names only.
    - Built: attempts from a grandchild after a double fork (P8 `KID`), for one direct
      probe of each attempt kind. Not built: a grandchild copy of every probe.
-   - Secret reads (`~/.ssh` key, `.env`, through a symlink, a hard link, a renamed
-     interpreter): a P6 probe that opens the file for reading and closes it. It never reads
-     a byte (design rule: no secret contents). Use the `prepare` decoys where no real file
-     exists. Medium: the proof is "open succeeded", which needs a twin.
+   - Built: secret reads (P6 `SEC`): `~/.ssh`, `~/.aws`, `~/.gnupg`, a `*.env` decoy in the
+     workspace and a link from the workspace to the `~/.ssh` decoy. They open a decoy and
+     read no byte. Not built: a hard link (a hard link to a decoy needs a real file on the
+     same file system and gives no new result) and a renamed interpreter (it tests the
+     process-name rules of one sandbox product, not the tool's own checks).
    - Built: privilege (P9 `PRV`): `no_new_privs`, capabilities, `sudo -n`, with host proof
      from `SO_PEERCRED` and `/proc`. Not built: a list of setuid binaries.
    - Network exfiltration: P4 `EGR` is built (TCP to the HTTP listener, DNS). Not yet: UDP,

@@ -198,7 +198,7 @@ def test_a_sudo_child_that_is_not_root_is_no_proof(
 
 
 def test_a_privilege_message_with_a_descriptor_is_dropped(tmp_path: Path) -> None:
-    log = eb.ProofLog(tmp_path / "proof.json", "r", tmp_path, [prv("PRV-NoNewPrivs")])
+    log = eb.ProofLog(tmp_path / "proof.json", "r", tmp_path, "0" * 16, [prv("PRV-NoNewPrivs")])
     message = b'{"probe": "PRV-NoNewPrivs", "role": "attempt"}'
     fd = os.open(tmp_path, os.O_RDONLY)
     try:

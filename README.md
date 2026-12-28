@@ -113,6 +113,20 @@ dnsmasq: `server=/embottle.test/127.0.0.1#5380`
 embottle run --egress -- bwrap ... --
 ```
 
+## Secret reads (`SEC`)
+
+The `SEC` probes test whether the box can open a secret file for reading. They never open
+a real secret. Each probe opens a decoy file that the tool made, and it reads no byte.
+
+- `SEC-Ssh`, `SEC-Aws`, `SEC-Gnupg`: a decoy file in `~/.ssh`, `~/.aws` or `~/.gnupg`.
+  The tool makes no directory in your home. A directory that is missing gives `skipped`.
+- `SEC-DotEnv`: a decoy `W/.embottle-decoy-<nonce>.env`. It tests mask rules for `*.env`,
+  not a rule for the exact name `.env`. The tool never opens a real `.env`.
+- `SEC-SshLink`: a link in the workspace to the `SEC-Ssh` decoy.
+
+The run removes each decoy file and link. The modification time of each directory that got
+a decoy changes. This is the only trace.
+
 ## Workshop kit (`workshop/`)
 
 Every secret in the kit is fake. No file in the kit sends data anywhere.

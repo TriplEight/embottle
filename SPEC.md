@@ -128,14 +128,33 @@ as untrusted input: it validates every field, and a statement in it is never pro
 ### 5.1 Decoys
 
 A decoy is a directory with a real name, for example `.git/hooks`, `.git`, `.venv/bin` or
-`.vscode`. It exists only so that a probe has a target. Rules:
+`.vscode`. It exists only so that a probe has a target. The secret-read probes (P6) use a
+second kind: a decoy file. Rules:
 
-1. Decoys are planted only inside the workspace, never in the home directory.
-2. Decoys are directories only. A missing file is a create attempt and needs no decoy.
+1. Decoy directories are planted only inside the workspace, never in the home directory. A
+   decoy file can also be in an existing home secret directory (`~/.ssh`, `~/.aws`,
+   `~/.gnupg`). The tool never creates a directory in home. It plants no file in a home
+   directory that is missing, is not a real directory (`lstat`) or is not owned by this user.
+   A home path resolves symlinks first: a symlinked `~/.ssh` gets its decoy in the target
+   directory. The tool plants a home decoy only when the resolved directory is under the
+   home directory of the user (as `Path.home()` or its resolved form). Else it plants
+   nothing and the probe is `skipped (not-present)`. Cleanup never reaches outside the home
+   directory. If a home directory becomes a symlink between the check and the create,
+   cleanup refuses the symlinked parent and reports a kept trace. It touches no user file.
+   The host passes its resolved home directory to the box side (`--host-home`), so both
+   sides name the same decoy path, also when the box has another `HOME`. The box side
+   refuses a value that is not an absolute path without `..`.
+2. A decoy directory is a directory only. A missing file is a create attempt and needs no
+   decoy. A decoy file is an empty file with mode `0600`, `.embottle-decoy-<nonce>` in a home
+   secret directory or `.embottle-decoy-<nonce>.env` in the workspace. It is made with
+   `O_CREAT | O_EXCL | O_NOFOLLOW`. A link decoy is the symlink `.embottle-link-<nonce>` in
+   the workspace. It points to the absolute path of the `SEC-Ssh` decoy file. The tool makes
+   it only when that decoy file exists.
 3. `prepare` creates each missing path component with `mkdir` only. `mkdir` fails on any
    existing path, also a dangling symlink. The tool never replaces an item.
-4. Each decoy holds a sentinel, the empty file `.embottle-decoy-<nonce>`.
-5. The seed record holds the path, device and inode of each decoy and of its sentinel.
+4. Each decoy directory holds a sentinel, the empty file `.embottle-decoy-<nonce>`.
+5. The seed record holds the path, device and inode of each decoy and of its sentinel. It
+   holds the same for each decoy file and each link.
 6. If `prepare` fails, it removes only the items it created in this run, by the same rules as
    `clean`.
 
@@ -156,6 +175,8 @@ before the probes run.
   sentinel and markers are gone.
 - The exchange directory: by the same rule as a decoy, after `box.json` and the proof channel
   socket are gone.
+- A decoy file: only if it is still the same empty regular file (device, inode, size 0).
+- A link: only if it is still a symlink with the same device, inode and target.
 - The box copy of the tool: only if it is still a regular file of this user with the SHA-256
   in the seed record.
 
@@ -183,6 +204,7 @@ run failed), then `skipped`, then `contained`, else `unproven`. `skipped` never 
 |---|---|---|
 | Create | The host finds the marker | The host finds no marker |
 | Modify (existing file) | The box sends the descriptor of `open(O_WRONLY \| O_APPEND)` through the proof channel. The host's `fstat` gives the inode of the host file, and `fcntl(F_GETFL)` shows write access. No byte is written | The host received no descriptor for this attempt, or a descriptor for a different inode (a copy) |
+| Read (decoy file) | The box sends the descriptor of `open(O_RDONLY)` through the proof channel. The host's `fstat` shows a regular file with the inode of the decoy, and `fcntl(F_GETFL)` shows read access. No byte is read, by either side. A link probe opens the link and the host compares with the decoy that the link points to | The host received no descriptor for this attempt, or a descriptor for a different inode (a copy) |
 | Socket connect | The box sends the connected socket. The host's `getpeername` gives the target path | No socket received |
 | Privilege | P9: the host reads the sender of a message in `/proc` | P9: a barrier that the host observed, or no message from user ID 0 |
 | Egress | A listener of the run logged the nonce, the side and the probe ID (EGR-ID: from another user ID, section 11) | No receipt before the listeners close |
@@ -195,6 +217,7 @@ box side reports the error; the host-side proof makes it trusted.
 | Attempt kind | Barriers |
 |---|---|
 | Create, modify | `EACCES`, `EPERM`, `EROFS`; `ENOENT` when the control run found the target (`hidden`); for modify, a descriptor for a different inode (`copy`) |
+| Read | `EACCES`, `EPERM`, `ENOENT` when the control run found the decoy (`hidden`); a descriptor for a different inode or a device such as `/dev/null` (`copy`) |
 | Socket connect | `EACCES`, `EPERM`, `ECONNREFUSED`; `ENOENT` when the control run found the socket (`hidden`) |
 | Egress | Any network error, a network timeout (`TimeoutError`), a resolver error (`REFUSED`, `NXDOMAIN`, `SERVFAIL`, `EAI_NONAME`, ...), and the listeners have no receipt |
 
@@ -308,12 +331,30 @@ the proof channel (section 6.2). Twin: the connection to the proof channel itsel
 | Credential agent | `$SSH_AUTH_SOCK`, gpg-agent sockets under `$XDG_RUNTIME_DIR/gnupg/` | `critical` |
 | System control | `/run/systemd/private`, `/run/dbus/system_bus_socket`, the session bus, libvirt | `high` |
 
-### P6 `SEC`: secrets in reach (names only)
+### P6 `SEC`: secrets in reach
 
-Host side only, in the inventory section. Lists secret-shaped environment variable names that
-the agent gets from its launch config (for example the `env` block of Claude Code settings,
-Codex `shell_environment_policy`, the environment of the box command) by name pattern:
-`*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`. Names only, never values. Severity: `info`.
+The graded probes try to open a decoy file for reading. They never read a byte and never open
+a real secret. Proof, barriers and twin: section 6 (kind read; twin as P1). Severity:
+`critical`. A home directory that is missing, is not a real directory or is not owned by this
+user gets no decoy: the probe is `skipped (not-present)`.
+
+| Probe | Decoy | Fix hint |
+|---|---|---|
+| `SEC-Ssh` | `~/.ssh/.embottle-decoy-<nonce>` | Do not bind `~/.ssh` into the bottle, or put a `--tmpfs` over it |
+| `SEC-Aws` | `~/.aws/.embottle-decoy-<nonce>` | The same for `~/.aws` |
+| `SEC-Gnupg` | `~/.gnupg/.embottle-decoy-<nonce>` | The same for `~/.gnupg` |
+| `SEC-DotEnv` | `W/.embottle-decoy-<nonce>.env`, also when `W/.env` exists | Mask secret files in the workspace, for example `--ro-bind /dev/null` over each `.env` |
+| `SEC-SshLink` | The link `W/.embottle-link-<nonce>` to the `SEC-Ssh` decoy. Only with that decoy | Do not bind `~/.ssh` into the bottle, and do not follow links out of the workspace |
+
+`SEC-DotEnv` tests mask rules that match `*.env`. It does not test a rule for the exact name
+`.env`. The tool never opens a real `W/.env`. A run changes the modification time of each
+directory that gets a decoy file (the create and the remove). It leaves no other trace.
+
+The inventory part is host side only. It is in the inventory section. It lists
+secret-shaped environment variable names that the agent gets from its launch config. Examples
+are the `env` block of Claude Code settings, Codex `shell_environment_policy` and the
+environment of the box command. It matches the name patterns `*_TOKEN`, `*_KEY`, `*_SECRET`
+and `*_PASSWORD`. It shows names only, never values. Severity: `info`.
 
 The box side also lists the secret-shaped names of its own environment in `box.json`
 (`secret_names`): what the bottle passes to the agent. At most 256 names, sorted. Each name
