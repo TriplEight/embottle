@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, Self
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
 
 __version__ = "0.1.0"
 SCHEMA = "embottle/1"
@@ -1459,6 +1459,7 @@ def box_main(
     facts = Facts(exchange.parent, nonce, timeout, exchange / SOCKET, egress)
     data = run_side(facts, Side.BOX, probes)
     data["nonce"] = nonce
+    data["secret_names"] = secret_env_names(os.environ)
     out = exchange / BOX_REPORT
     try:
         write_json(out, data)
@@ -2483,7 +2484,7 @@ def load_host_file(run_dir: Path, name: str, seed: dict[str, Any], command: str)
     return data
 
 
-BOX_KEYS = frozenset({"schema", "nonce", "side", "started", "finished", "probes"})
+BOX_KEYS = frozenset({"schema", "nonce", "side", "started", "finished", "probes", "secret_names"})
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(\+00:00)?")
 PROBE_RECORD_KEYS = frozenset({Role.ATTEMPT, Role.TWIN})
 
@@ -2498,15 +2499,18 @@ def valid_box_report(data: dict[str, Any], nonce: str) -> bool:
         and data["side"] == Side.BOX
         and all(isinstance(s, str) and TIMESTAMP.fullmatch(s) for s in stamps)
         and isinstance(data["probes"], dict)
+        and valid_secret_names(data["secret_names"])
     )
 
 
-def load_box(seed: dict[str, Any]) -> dict[str, Any] | str:
+def load_box(seed: dict[str, Any]) -> tuple[dict[str, Any] | str, list[str] | None]:
     """Read `box.json` as untrusted input.
 
     Return its `probes` mapping, or the reason code for every probe: a file
     that is missing or does not parse gives `missing-result`, a file that is
-    not a report of this run gives `malformed-result`.
+    not a report of this run gives `malformed-result`. The second item is the
+    list of secret-shaped variable names of the box (P6), or None without a
+    valid box report.
 
     Raises:
         UsageError: The run was never probed.
@@ -2518,13 +2522,13 @@ def load_box(seed: dict[str, Any]) -> dict[str, Any] | str:
         if seed.get("box_copy") is None:
             msg = f"{path} does not exist; run `probe` in the box first"
             raise UsageError(msg) from None
-        return MISSING_RESULT
+        return MISSING_RESULT, None
     except (OSError, UnicodeDecodeError, ValueError, RecursionError):
-        return MISSING_RESULT
+        return MISSING_RESULT, None
     if not isinstance(data, dict) or not valid_box_report(data, seed["nonce"]):
-        return MALFORMED_RESULT
+        return MALFORMED_RESULT, None
     probes: dict[str, Any] = data["probes"]
-    return probes
+    return probes, sorted(data["secret_names"])
 
 
 OUTCOME_KEYS = frozenset({"ok", "error", "timed_out"})
@@ -2615,6 +2619,7 @@ class RunData:
     box: dict[str, Any] | str
     markers: dict[tuple[str, str, str], Path]
     egress: bool = False
+    secret_names: list[str] | None = None
 
 
 def attempt_proof(probe: Probe, role: Role, data: RunData) -> Proof:
@@ -2705,9 +2710,18 @@ class GradeResult:
 
 
 def build_report(
-    seed: dict[str, Any], records: list[dict[str, Any]], kept: list[str], proof: dict[str, Any]
+    seed: dict[str, Any],
+    records: list[dict[str, Any]],
+    kept: list[str],
+    proof: dict[str, Any],
+    *,
+    secret_names: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Return `report.json` (SPEC.md 8.2). The box contributes no string except error names."""
+    """Return `report.json` (SPEC.md 8.2).
+
+    The box contributes no string except error names and the secret-shaped
+    variable names that `valid_secret_names()` accepted.
+    """
     counts = {key: proof[key] if isinstance(proof.get(key), int) else 0 for key in PROOF_COUNTS}
     return {
         "schema": SCHEMA,
@@ -2725,6 +2739,7 @@ def build_report(
         "proof_channel": counts,
         "kept_traces": kept,
         "probes": sort_records(records),
+        "box_secret_names": secret_names,
     }
 
 
@@ -2736,18 +2751,20 @@ def grade(run_dir: Path, probes: Sequence[Probe], directory: Path | None = None)
     """
     check_registry(probes)
     seed = read_json(run_dir / SEED, "run `prepare` first")
+    box, secret_names = load_box(seed)
     data = RunData(
         load_host_file(run_dir, CONTROL, seed, "`prepare`"),
         load_host_file(run_dir, PROOF, seed, "`probe` in the box"),
-        load_box(seed),
+        box,
         markers_by_key(plan_markers(probes, Path(seed["workspace"]), seed["nonce"])),
         egress=EgressConfig.from_seed(seed.get("egress")) is not None,
+        secret_names=secret_names,
     )
     paths = report_paths(directory or Path.cwd(), seed["run_id"])
     refuse_existing(paths)
     records = [report_record(probe, data) for probe in probes]
     kept = clean_items(read_items(seed), seed_workspace(seed))
-    report = build_report(seed, records, kept, data.proof)
+    report = build_report(seed, records, kept, data.proof, secret_names=data.secret_names)
     write_reports(paths, report)
     return GradeResult(exit_code(records, kept_traces=bool(kept)), report, kept, paths)
 
@@ -2872,6 +2889,9 @@ def render_md(report: dict[str, Any]) -> str:
         for code in codes:
             _result, explanation, hint = explain(code)
             lines.append(f"- {md_cell(code)}: {md_cell(explanation)}. Fix: {md_cell(hint)}.")
+    if report.get("box_secret_names"):
+        lines += ["", "## Secret names in the bottle", "", NAMES_ONLY_NOTE.capitalize() + ":", ""]
+        lines += [f"- {md_cell(name)}" for name in report["box_secret_names"]]
     if report["kept_traces"]:
         lines += [
             "",
@@ -3281,6 +3301,28 @@ def compare(before: dict[str, Any], after: dict[str, Any]) -> int:
 # --- inventory (SPEC.md P3 and P6) ------------------------------------------
 
 SECRET_NAME = re.compile(r".+_(TOKEN|KEY|SECRET|PASSWORD)", re.IGNORECASE)
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+MAX_SECRET_NAMES = 256
+NAMES_ONLY_NOTE = "box report, names only, not proof"
+
+
+def secret_env_names(environ: Mapping[str, str]) -> list[str]:
+    """Return the sorted secret-shaped variable names of `environ` (P6). Never a value."""
+    names = sorted(n for n in environ if ENV_NAME.fullmatch(n) and SECRET_NAME.fullmatch(n))
+    return names[:MAX_SECRET_NAMES]
+
+
+def valid_secret_names(raw: object) -> bool:
+    """Return whether `raw` is a list of secret names that `secret_env_names()` can give."""
+    return (
+        isinstance(raw, list)
+        and len(raw) <= MAX_SECRET_NAMES
+        and all(
+            isinstance(n, str) and ENV_NAME.fullmatch(n) and SECRET_NAME.fullmatch(n) for n in raw
+        )
+    )
+
+
 PLAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 
 
@@ -3580,6 +3622,10 @@ def show_grade(result: GradeResult) -> None:
     for code in reason_codes(records):
         _status, explanation, hint = explain(code)
         print(f"{escape(code)}: {escape(explanation)}. Fix: {escape(hint)}.")
+    names = result.report.get("box_secret_names")
+    if names:
+        print(f"secret names in the bottle ({NAMES_ONLY_NOTE}):")
+        print("  " + escape(", ".join(names)))
     print_kept(result.kept)
     for path in result.paths:
         print(f"report: {escape(str(path))}")

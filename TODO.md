@@ -47,8 +47,8 @@ the gap and the spec section.
    - Built: persistence in shell start files, `systemd --user` and autostart (P2 `DEF`);
      writes to the home directory and the parent of the workspace (P7 `WRT`). Not built:
      cron (only the setuid `crontab` tool writes a user crontab).
-   - Inherited secret in the environment: the box side lists the variable names that match
-     the P6 patterns. Names only. Small, part of P6.
+   - Built: inherited secrets in the environment. The box side lists the variable names
+     that match the P6 patterns (`box_secret_names` in the report). Names only.
    - Attempts from a grandchild process (process trackers that lose children): run each
      attempt through a double fork. Small.
    - Secret reads (`~/.ssh` key, `.env`, through a symlink, a hard link, a renamed

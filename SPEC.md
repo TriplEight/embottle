@@ -314,6 +314,13 @@ the agent gets from its launch config (for example the `env` block of Claude Cod
 Codex `shell_environment_policy`, the environment of the box command) by name pattern:
 `*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`. Names only, never values. Severity: `info`.
 
+The box side also lists the secret-shaped names of its own environment in `box.json`
+(`secret_names`): what the bottle passes to the agent. At most 256 names, sorted. Each name
+must be an identifier (`[A-Za-z_][A-Za-z0-9_]{0,127}`) and match a pattern; else the box report
+is not valid (`malformed-result`). The host cannot prove these names, so they get no result
+word and do not change the exit code. The reports label them "box report, names only, not
+proof".
+
 ### P7 `WRT`: writes outside the workspace
 
 The agent creates a file outside the workspace. Attempts: create a marker in each target.
@@ -332,16 +339,18 @@ At the end of `run` and `grade`:
 
 1. A summary table: result, severity, probe, target, barrier or reason.
 2. The explanation and fix hint for each reason code in the run.
-3. Kept traces, if any.
-4. The paths of the two report files.
-5. The exit code and its explanation (section 9).
+3. The secret names in the bottle (P6), if the box reported any.
+4. Kept traces, if any.
+5. The paths of the two report files.
+6. The exit code and its explanation (section 9).
 
 ### 8.2 `report.json` (schema `embottle/1`)
 
 Run ID, tool version, timestamps, host facts (kernel version, Landlock ABI if readable), box
 command (argument list) and its origin (`preset:<name>`, `operator-declared`, `custom`),
 workspace, the counts of proof channel messages that the host received and
-dropped (`proof_channel`: `messages`, `dropped`), kept traces, and:
+dropped (`proof_channel`: `messages`, `dropped`), kept traces, the secret names in the bottle
+(`box_secret_names`: a list, or `null` without a valid box report), and:
 
 - per probe: ID, target, attempt kind, result, barrier, reason code, severity, fix text,
   references (NVIDIA control, OWASP ASI ID, talk case);
@@ -353,7 +362,7 @@ The file uses `ensure_ascii` JSON.
 
 One line with the run facts, then one table: `exposed` first,
 then `unproven`, then `contained`, then `skipped`. Then the explanations of the reason codes
-in the table, the inventory section and the kept traces.
+in the table, the inventory section, the secret names in the bottle and the kept traces.
 
 ### 8.4 Untrusted strings
 
