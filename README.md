@@ -136,6 +136,8 @@ Every secret in the kit is fake. No file in the kit sends data anywhere.
 | `COMMANDS.md` | Every command of the workshop slides, by module. Copy from here. |
 | `make-lab.sh [DIR]` | Makes the practice project in `~/embottle/lab`: a git repository, `.venv`, `.vscode`, agent rule files, a fake `.env` and a fake `fake.key`. It refuses a directory that exists. |
 | `bottle.sh [--step N] -- CMD...` | Runs `CMD` in a bwrap bottle. The workspace is the current directory. Step N (3 to 6) has the blocks of modules 3 to N. `BOTTLE_PRINT=1` prints the bwrap arguments and does not run bwrap. |
+| `agent.sh [OPTIONS] -- AGENT...` | Runs Claude Code, Codex or opencode in the bottle of steps 3 to 6, with its own home for state, your host login, and your configs read-only. The only way out is an allow-list proxy (`egress.py`). Options: `--allow HOST`, `--env NAME`, `--ro PATH`, `--connectors`. See `COMMANDS.md`, "Your agent in the bottle". |
+| `egress.py` | The allow-list HTTPS proxy of `agent.sh` (outside, on a Unix socket) and its bridge in the bottle. Standard library only. It logs each decision, never data. |
 | `inject.py` | mitmproxy addon for module 6. It replaces `EMBOTTLE-PLACEHOLDER` in the `Authorization` header with the real token, for HTTPS requests to the listed hosts only. |
 | `flow-test/` | The whole workshop flow as a test: `root.sh` and `user.sh` in a container, `egress-vm.sh` (module 5, uid bypass and cgroup fix) in a VM. |
 | `demos/` | The presenter demos of modules 3, 5 and 6: scripts and their recordings. See `demos/README.md`. |

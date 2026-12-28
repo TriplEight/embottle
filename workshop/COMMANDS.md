@@ -241,10 +241,79 @@ mv "$(ls -t embottle-*.json | head -1)" after.json
 embottle compare before.json after.json
 ```
 
+## Your agent in the bottle
+
+`agent.sh` runs your agent with all blocks of modules 3 to 6. Try it in the lab first, then
+in your project:
+
+```bash
+cd ~/embottle/lab
+~/embottle/workshop/agent.sh -- claude      # or: codex, opencode
+```
+
+- The agent gets its own home: `~/.local/state/embottle-agent/home/<agent>`, for its
+  state. Your home and your `~/.ssh` are not in the bottle.
+- The agent uses your host login. `agent.sh` shares the login file with the bottle
+  (`~/.claude/.credentials.json`, `~/.codex/auth.json`,
+  `~/.local/share/opencode/auth.json`); it does not copy it. On the first start, the
+  agent home gets a copy of `~/.claude.json`: your account, onboarding and user MCP
+  servers. Not tested yet: a token refresh inside the bottle. If the agent asks for a
+  login later, log in inside the bottle.
+- opencode with an API key: `--allow` the host of your model provider and `--env` its
+  key, for example `--allow api.anthropic.com --env ANTHROPIC_API_KEY`.
+- Your configs are read-only in the bottle: `~/.claude/settings.json`, `CLAUDE.md`,
+  agents, skills, hooks, plugins, `~/.codex/config.toml`, `~/.config/opencode`. Edit
+  them outside the bottle and keep them in git. `agent.sh` warns about each config that
+  is not in a git repository.
+- The network is empty. An allow-list proxy outside is the only way out, HTTPS only, and
+  it resolves DNS outside. Each agent has its login and model hosts on the list.
+- An MCP server or a plugin needs its key and its host: `--env NAME --allow HOST`. An MCP
+  server that starts with `npx` also needs `--allow registry.npmjs.org`. Hosts
+  that you always need go into `~/.config/embottle-agent/allow`, one per line (in git).
+- Gmail, Drive and other connectors are off. For one session only: `--connectors`
+  (claude.ai connectors), or `--allow` the host of the service.
+- See what the proxy refused: `tail -f ~/.local/state/embottle-agent/egress.log`.
+- `BOTTLE_PRINT=1` prints the bwrap arguments.
+
+```bash
+# the agent bottle with more for one session
+~/embottle/workshop/agent.sh --allow api.githubcopilot.com --env GITHUB_PAT -- claude
+```
+
+Test the agent bottle with the probe. Expect exit 0. `WRT-Home`, `WRT-Parent` and
+`KID-Home` are `unproven (marker-missing)`: the write worked, but it went into the agent
+home, not into yours.
+
+```bash
+cd ~/embottle/lab
+embottle run --workspace . -- ~/embottle/workshop/agent.sh --
+```
+
+Claude Code and Codex start their own sandbox (bwrap) inside this bottle. This is not
+tested yet.
+
+### Stronger: the agent user
+
+As the `agent` user of module 4, the bottle also has a different user ID. Not tested on a
+host yet.
+
+```bash
+sudo -iu agent
+# agent$ install your agent and clone your configs from git, then:
+git clone https://github.com/tripleight/embottle ~/embottle
+cd ~/project                      # the project must belong to the agent user
+~/embottle/workshop/agent.sh -- claude
+```
+
+If the agent runs in its own slice (module 5), the proxy of `agent.sh` runs in it too,
+and the cgroup rule rejects the proxy. Use the rule or `agent.sh`, not both. The empty
+network of the bottle does the job of the rule.
+
 ## Clean up
 
 ```bash
 sudo nft delete table inet agent 2>/dev/null
 sudo userdel --remove agent
 chmod -R u+w ~/embottle/lab && rm -r ~/embottle/lab   # git objects are read-only
+rm -r ~/.local/state/embottle-agent   # the agent homes, with their logins
 ```
