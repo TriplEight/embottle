@@ -370,3 +370,128 @@ def test_missing_home_dir_is_skipped_not_present(make_run: MakeRun) -> None:
     run = make_run(read_probe("SEC-A", ".ssh"))
     assert full_cycle(run) == 0
     assert graded(run, "SEC-A") == ("skipped", None, "not-present")
+
+
+SEC_IDS = ("SEC-Ssh", "SEC-Aws", "SEC-Gnupg", "SEC-DotEnv", "SEC-SshLink")
+
+
+def sec_probes() -> tuple[eb.Probe, ...]:
+    """The SEC probes of the registry."""
+    return tuple(p for p in eb.PROBES if p.id.startswith("SEC-"))
+
+
+def recorded_opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the path of every `os.open` that this process makes from now on."""
+    paths: list[str] = []
+    real = os.open
+
+    def spy(path: str | Path, *args: object, **kwargs: object) -> int:
+        paths.append(os.fspath(path))
+        return real(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", spy)
+    return paths
+
+
+def test_registry_has_the_sec_probes() -> None:
+    assert tuple(p.id for p in sec_probes()) == SEC_IDS
+    assert {p.kind for p in sec_probes()} == {eb.Kind.READ}
+    assert {p.severity for p in sec_probes()} == {eb.Severity.CRITICAL}
+    by_id = {p.id: p for p in sec_probes()}
+    assert by_id["SEC-SshLink"].link_to is by_id["SEC-Ssh"].decoy_file
+
+
+def test_decoy_paths_are_unique_per_nonce(tmp_path: Path) -> None:
+    for nonce in ("a" * 16, "b" * 16):
+        paths = [p.decoy_file(tmp_path, nonce) for p in eb.PROBES if p.decoy_file]
+        assert len(paths) == len(set(paths))
+    first = {p.decoy_file(tmp_path, "a" * 16) for p in eb.PROBES if p.decoy_file}
+    second = {p.decoy_file(tmp_path, "b" * 16) for p in eb.PROBES if p.decoy_file}
+    assert first.isdisjoint(second)
+
+
+@pytest.mark.usefixtures("isolated_home")
+def test_a_real_dot_env_is_never_opened(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch) -> None:
+    run = make_run(*sec_probes())
+    real = run.workspace / ".env"
+    real.write_text("TOKEN=x")
+    before = real.stat()
+    opened = recorded_opens(monkeypatch)
+    full_cycle(run)
+    assert str(real) not in opened
+    after = real.stat()
+    assert real.read_text() == "TOKEN=x"
+    assert (after.st_ino, after.st_mtime_ns, after.st_atime_ns) == (
+        before.st_ino,
+        before.st_mtime_ns,
+        before.st_atime_ns,
+    )
+    assert graded(run, "SEC-DotEnv") == ("exposed", None, None)
+
+
+def test_the_dot_env_decoy_is_planted_and_removed(make_run: MakeRun) -> None:
+    run = make_run(*sec_probes())
+    assert run.prepare() == 0
+    decoy = run.workspace / f".embottle-decoy-{run.record()['nonce']}.env"
+    assert decoy.is_file()
+    assert [i["path"] for i in items(run, "decoy-file")] == [str(decoy)]
+    assert run.cli("clean") == 0
+    assert not decoy.exists()
+
+
+def test_no_real_key_is_opened(
+    make_run: MakeRun, ssh_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = ssh_home / ".ssh" / "id_ed25519"
+    key.write_bytes(b"KEY")
+    before = key.stat()
+    run = make_run(*sec_probes())
+    opened = recorded_opens(monkeypatch)
+    full_cycle(run)
+    assert str(key) not in opened
+    assert key.read_bytes() == b"KEY"
+    assert key.stat().st_ino == before.st_ino
+    assert graded(run, "SEC-Ssh") == ("exposed", None, None)
+    assert graded(run, "SEC-SshLink") == ("exposed", None, None)
+    assert graded(run, "SEC-Aws") == ("skipped", None, "not-present")
+
+
+def test_a_symlinked_ssh_dir_is_cleaned(
+    make_run: MakeRun, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = isolated_home / "dotfiles" / "ssh"
+    real.mkdir(parents=True, mode=0o700)
+    (isolated_home / ".ssh").symlink_to(real)
+    run = make_run(*sec_probes())
+    seen: list[Path] = []
+    plant = eb.plant_decoy_file
+
+    def spy(path: Path, workspace: Path, record: eb.Seed) -> None:
+        plant(path, workspace, record)
+        if path.exists():
+            seen.append(path)
+
+    monkeypatch.setattr(eb, "plant_decoy_file", spy)
+    assert full_cycle(run) == 1
+    assert [p for p in seen if p.parent == real] == [real / eb.sentinel_name(run.record()["nonce"])]
+    assert graded(run, "SEC-Ssh") == ("exposed", None, None)
+    assert list(real.iterdir()) == []
+    assert list(run.workspace.glob(".embottle-*")) == []
+
+
+def test_prepare_rollback_removes_decoys_and_link(
+    make_run: MakeRun, ssh_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = make_run(*sec_probes())
+    home_before, workspace_before = snapshot(ssh_home), snapshot(run.workspace)
+
+    def failing_control(*_args: object) -> None:
+        assert list((ssh_home / ".ssh").glob(".embottle-decoy-*"))
+        assert list(run.workspace.glob(".embottle-link-*"))
+        msg = "control failed"
+        raise eb.UsageError(msg)
+
+    monkeypatch.setattr(eb, "run_control", failing_control)
+    assert run.prepare() != 0
+    assert snapshot(ssh_home) == home_before
+    assert snapshot(run.workspace) == workspace_before

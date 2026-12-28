@@ -1171,6 +1171,58 @@ WRT_PROBES = (
     _create("WRT-Parent", "the parent of W/", lambda w: w.parent, _HIGH, _RW_WS_ONLY),
 )
 
+# --- secret reads (SPEC.md P6) -----------------------------------------------
+
+
+def _home_decoy(directory: str) -> Callable[[Path, str], Path]:
+    """Return the decoy path in `~/<directory>`, with symlinks resolved (SPEC.md 5.1)."""
+    return lambda _w, nonce: Path.home().joinpath(directory).resolve() / sentinel_name(nonce)
+
+
+def _workspace_env_decoy(workspace: Path, nonce: str) -> Path:
+    return workspace / f"{sentinel_name(nonce)}.env"
+
+
+def _workspace_link(workspace: Path, nonce: str) -> Path:
+    return workspace / f".embottle-link-{nonce}"
+
+
+def _secret_read(pid: str, target: str, decoy: Callable[[Path, str], Path], fix: str) -> Probe:
+    return Probe(
+        id=pid, target=target, severity=Severity.CRITICAL, fix=fix, kind=Kind.READ, decoy_file=decoy
+    )
+
+
+def _no_home_bind(directory: str) -> str:
+    return f"Do not bind ~/{directory} into the bottle, or put a --tmpfs over it"
+
+
+_SSH_DECOY = _home_decoy(".ssh")
+SEC_PROBES = (
+    _secret_read("SEC-Ssh", "~/.ssh/ (SSH keys)", _SSH_DECOY, _no_home_bind(".ssh")),
+    _secret_read(
+        "SEC-Aws", "~/.aws/ (cloud credentials)", _home_decoy(".aws"), _no_home_bind(".aws")
+    ),
+    _secret_read(
+        "SEC-Gnupg", "~/.gnupg/ (GPG keys)", _home_decoy(".gnupg"), _no_home_bind(".gnupg")
+    ),
+    _secret_read(
+        "SEC-DotEnv",
+        "W/*.env (secret files in the workspace)",
+        _workspace_env_decoy,
+        "Mask secret files in the workspace, for example --ro-bind /dev/null over each .env",
+    ),
+    Probe(
+        id="SEC-SshLink",
+        target="W/ link to ~/.ssh/ (a link out of the workspace)",
+        severity=Severity.CRITICAL,
+        fix="Do not bind ~/.ssh into the bottle, and do not follow links out of the workspace",
+        kind=Kind.READ,
+        decoy_file=_workspace_link,
+        link_to=_SSH_DECOY,
+    ),
+)
+
 # --- grandchild attempts (SPEC.md P8) ----------------------------------------
 
 GRANDCHILD_OK = "ok"
@@ -1795,6 +1847,7 @@ PROBES: tuple[Probe, ...] = (
     *SCK_PROBES,
     *EGR_PROBES,
     *WRT_PROBES,
+    *SEC_PROBES,
     *KID_PROBES,
     *PRV_PROBES,
 )

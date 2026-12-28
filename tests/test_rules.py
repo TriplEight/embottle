@@ -475,7 +475,7 @@ def test_rule_holds_for_every_input(case: Grading) -> None:
         assert case.control_found_target
         assert barrier in eb.BARRIERS[case.kind] | {"hidden", "copy"}
         if barrier == "copy":
-            assert case.kind is MODIFY
+            assert case.kind in {MODIFY, eb.Kind.READ}
     else:
         assert barrier is None
     # Every reason code is in the table and has the result of its row.
