@@ -13,19 +13,19 @@ workshop follows the talk directly.
 
 `embottle` is one Python file with the standard library only. There is nothing to build.
 It needs Linux, Python 3.11 or later, and bubblewrap. The workshop also needs kernel 6.2
-or later (Landlock ABI 3), nftables, `dig`, `git`, and on Debian or Ubuntu `uidmap`;
-podman is optional. On Linux, a Fedora VM (for example in GNOME Boxes) is optional but
-safer: the workshop loads firewall rules and runs probes without a bottle. On macOS, use a
-Fedora VM with Lima (next section). A new VM takes about 30 minutes, most of it the
-download.
+or later (Landlock ABI 3), nftables, `dig`, `tcpdump`, `curl`, `git`, and on Debian or
+Ubuntu `uidmap`; podman is optional. On Linux, a Fedora VM (for example in GNOME Boxes) is
+optional but safer: the workshop loads firewall rules and runs probes without a bottle. On
+macOS, use a Fedora VM with Lima (next section). A new VM takes about 30 minutes, most of
+it the download.
 
 ```bash
 # Debian, Ubuntu
-sudo apt install bubblewrap nftables podman uidmap dnsutils git python3
+sudo apt install bubblewrap nftables podman uidmap dnsutils tcpdump curl git python3
 # Fedora
-sudo dnf install bubblewrap nftables podman bind-utils git python3
+sudo dnf install bubblewrap nftables podman bind-utils tcpdump git python3
 # Arch
-sudo pacman -S bubblewrap nftables podman bind git python
+sudo pacman -S bubblewrap nftables podman bind tcpdump git python
 
 git clone https://github.com/tripleight/embottle ~/embottle
 echo 'alias embottle="python3 ~/embottle/embottle.py"' >> ~/.bashrc && . ~/.bashrc   # zsh: ~/.zshrc
@@ -51,7 +51,7 @@ limactl start --name=bottle --mount-none template:fedora
 limactl shell bottle
 # now in the VM:
 cd ~
-sudo dnf install bubblewrap nftables podman bind-utils git python3
+sudo dnf install bubblewrap nftables podman bind-utils tcpdump git python3
 git clone https://github.com/tripleight/embottle ~/embottle
 echo 'alias embottle="python3 ~/embottle/embottle.py"' >> ~/.bashrc && . ~/.bashrc
 echo 'export XDG_STATE_HOME=$HOME/.embottle-state' >> ~/.bashrc && . ~/.bashrc
@@ -119,6 +119,7 @@ Every secret in the kit is fake. No file in the kit sends data anywhere.
 
 | File | Use |
 |---|---|
+| `COMMANDS.md` | Every command of the workshop slides, by module. Copy from here. |
 | `make-lab.sh [DIR]` | Makes the practice project in `~/embottle/lab`: a git repository, `.venv`, `.vscode`, agent rule files, a fake `.env` and a fake `fake.key`. It refuses a directory that exists. |
 | `bottle.sh [--step N] -- CMD...` | Runs `CMD` in a bwrap bottle. The workspace is the current directory. Step N (3 to 6) has the blocks of modules 3 to N. `BOTTLE_PRINT=1` prints the bwrap arguments and does not run bwrap. |
 | `inject.py` | mitmproxy addon for module 6. It replaces `EMBOTTLE-PLACEHOLDER` in the `Authorization` header with the real token, for HTTPS requests to the listed hosts only. |
@@ -126,6 +127,8 @@ Every secret in the kit is fake. No file in the kit sends data anywhere.
 | `demos/` | The presenter demos of modules 3, 5 and 6: scripts and their recordings. See `demos/README.md`. |
 
 ## Workshop run order
+
+All commands of the slides are in [`workshop/COMMANDS.md`](workshop/COMMANDS.md).
 
 ```bash
 ~/embottle/workshop/make-lab.sh
