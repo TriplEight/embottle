@@ -215,6 +215,7 @@ local-zone: "pypi.org." transparent
 cd ~/embottle/lab
 bash -c 'source .env && export' | grep WORKSHOP    # the export leak: the fake token
 ~/embottle/workshop/bottle.sh --step 6 -- env      # the empty environment
+~/embottle/workshop/bottle.sh --step 6 -- cat .env # cat: .env: Permission denied
 embottle run --workspace . -- ~/embottle/workshop/bottle.sh --step 6 --
 ```
 
