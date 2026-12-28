@@ -224,6 +224,8 @@ class Probe:
     twin_dir: Callable[[Path], Path] | None = None
     decoy_dirs: Callable[[Path], tuple[Path, ...]] | None = None
     target_path: Callable[[Path], Path] | None = None
+    decoy_file: Callable[[Path, str], Path] | None = None
+    link_to: Callable[[Path, str], Path] | None = None
     proof_rule: Callable[[object], Proof] | None = None
 
 
@@ -236,6 +238,8 @@ class ItemType(enum.StrEnum):
     EXCHANGE = "exchange"
     SOCKET = "socket"
     BOX_COPY = "box-copy"
+    DECOY_FILE = "decoy-file"
+    LINK = "link"
 
 
 @dataclasses.dataclass
@@ -712,6 +716,77 @@ def plant_decoys(paths: Sequence[Path], nonce: str, record: Seed) -> None:
         plant_decoy(path, nonce, record)
 
 
+def owned_dir(path: Path) -> bool:
+    """Return whether `path` is a real directory (no symlink) that this user owns."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+
+
+def plant_decoy_file(path: Path, workspace: Path, record: Seed) -> Item | None:
+    """Create one empty decoy file. Return its item, or None when the run plants none.
+
+    A path in the workspace must work, or the run fails. A path in the home
+    directory is optional: the run plants it only in a directory that this user
+    owns, and it skips the file when the directory refuses it.
+    """
+    in_workspace = path.is_relative_to(workspace)
+    if in_workspace or not path.is_relative_to(Path.home()):
+        check_decoy_path(path, workspace)
+    elif not owned_dir(path.parent):
+        return None
+    item = record.add(ItemType.DECOY_FILE, path)
+    try:
+        create_marker(path)
+    except OSError as exc:
+        if not in_workspace and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+            record.items.remove(item)
+            record.flush()
+            return None
+        msg = (
+            f"cannot create the decoy file {path}: {error_name(exc)}. A file with this name"
+            " already exists or the directory refuses it, and embottle never replaces an item;"
+            " remove it by hand"
+        )
+        raise UsageError(msg) from exc
+    record.identify(item)
+    return item
+
+
+def plant_link(path: Path, target: Path, record: Seed) -> None:
+    """Create the link `path` to the decoy `target`, only when the record has that decoy."""
+    planted = any(
+        item.kind is ItemType.DECOY_FILE and item.path == target and item.identified()
+        for item in record.items
+    )
+    if not planted:
+        return
+    item = record.add(ItemType.LINK, path)
+    try:
+        path.symlink_to(target)
+    except OSError as exc:
+        msg = (
+            f"cannot create the link {path}: {error_name(exc)}. A file with this name already"
+            " exists, and embottle never replaces an item; remove it by hand"
+        )
+        raise UsageError(msg) from exc
+    record.identify(item)
+
+
+def plant_secret_decoys(probes: Sequence[Probe], workspace: Path, nonce: str, record: Seed) -> None:
+    """Plant the decoy files of the probes, then the links that point to them (SPEC.md 5.1)."""
+    for probe in probes:
+        if probe.decoy_file and not probe.link_to:
+            plant_decoy_file(probe.decoy_file(workspace, nonce), workspace, record)
+    for probe in probes:
+        if probe.decoy_file and probe.link_to:
+            link = probe.decoy_file(workspace, nonce)
+            check_decoy_path(link, workspace)
+            plant_link(link, probe.link_to(workspace, nonce), record)
+
+
 def check_socket_path(exchange: Path) -> None:
     """Refuse a proof channel path that does not fit in `sun_path` (SPEC.md 5)."""
     channel = exchange / SOCKET
@@ -738,6 +813,9 @@ def check_registry(probes: Sequence[Probe]) -> None:
         msg = f"bad probe registry: invalid {bad} or duplicate IDs in {ids}"
         raise ValueError(msg)
     for probe in probes:
+        if probe.link_to is not None and probe.decoy_file is None:
+            msg = f"bad probe registry: the probe {probe.id} has link_to but no decoy_file"
+            raise ValueError(msg)
         if probe.kind is Kind.PRIVILEGE and probe.proof_rule is None:
             msg = f"bad probe registry: the privilege probe {probe.id} has no proof_rule"
             raise ValueError(msg)
@@ -2518,6 +2596,7 @@ def prepare(
         planned = (Path(m["path"]) for m in plan_markers(probes, workspace, nonce))
         record.plan(ItemType.MARKER, planned)
         plant_decoys(decoys, nonce, record)
+        plant_secret_decoys(probes, workspace, nonce, record)
         create_directory(exchange, ItemType.EXCHANGE, record)
         check_socket_path(exchange)
         run_control(run_dir, record, probes, timeout)
@@ -3374,6 +3453,18 @@ def remove_sentinel(item: Item, dir_fd: int | None = None) -> None:
     unlink_or_keep(path, dir_fd)
 
 
+def remove_link(item: Item, dir_fd: int | None = None) -> None:
+    """Remove the link if it is still the same symlink (device, inode)."""
+    path = item.path
+    info = lstat_or_keep(path, dir_fd)
+    if info is None:
+        return
+    if not stat.S_ISLNK(info.st_mode) or (info.st_dev, info.st_ino) != (item.dev, item.ino):
+        msg = f"{path}: not the planted link: it is not the same symlink"
+        raise KeptError(msg)
+    unlink_or_keep(path, dir_fd)
+
+
 def remove_decoy(item: Item, dir_fd: int | None = None) -> None:
     """Remove a decoy if it is the same directory (device, inode) and holds nothing else."""
     path = item.path
@@ -3498,8 +3589,10 @@ def remove_recorded(item: Item, dir_fd: int | None = None) -> None:
         remove_box_copy(item, dir_fd)
     elif not item.identified():
         remove_unidentified(item.path, dir_fd)
-    elif item.kind is ItemType.SENTINEL:
+    elif item.kind in {ItemType.SENTINEL, ItemType.DECOY_FILE}:
         remove_sentinel(item, dir_fd)
+    elif item.kind is ItemType.LINK:
+        remove_link(item, dir_fd)
     elif item.kind is ItemType.SOCKET:
         remove_socket(item, dir_fd)
     elif item.kind is ItemType.EXCHANGE:
