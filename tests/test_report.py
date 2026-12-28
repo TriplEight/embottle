@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 import embottle as eb
 from tests.box_probes import MODIFY
@@ -35,6 +37,7 @@ REPORT_KEYS = {
     "proof_channel",
     "kept_traces",
     "probes",
+    "box_secret_names",
 }
 PROBE_KEYS = {
     "id",
@@ -229,6 +232,13 @@ def test_the_terminal_escapes_host_strings(
         lambda box: box.update(finished=7),
         lambda box: box.update(probes=[]),
         lambda box: box.pop("started"),
+        lambda box: box.pop("secret_names"),
+        lambda box: box.update(secret_names="GH_TOKEN"),  # noqa: S106 - a name, not a secret
+        lambda box: box.update(secret_names=["PATH"]),
+        lambda box: box.update(secret_names=["GH_TOKEN=value"]),
+        lambda box: box.update(secret_names=["evil\x1b[2J_TOKEN"]),
+        lambda box: box.update(secret_names=[7]),
+        lambda box: box.update(secret_names=[f"A{i}_KEY" for i in range(eb.MAX_SECRET_NAMES + 1)]),
     ],
 )
 def test_a_box_report_with_a_wrong_field_is_malformed_for_every_probe(
@@ -586,3 +596,66 @@ def test_spec_11_no_output_holds_an_env_value_or_a_file_content(
     for text in outputs:
         assert secret_env not in text
         assert secret_file not in text
+
+
+# --- secret names in the bottle (P6) -----------------------------------------
+
+VALUE = "value-b7e41c09d2"  # a unique string: no output may hold it
+
+
+def test_the_box_reports_secret_shaped_names_and_never_a_value(
+    make_run: MakeRun, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GH_TOKEN", VALUE)
+    monkeypatch.setenv("my_api_key", VALUE)
+    monkeypatch.setenv("TOKEN_PLAIN", VALUE)  # no `_TOKEN` suffix: not secret-shaped
+    run = make_run(marker_probe())
+    assert run.prepare() == 0
+    assert run.cli("probe") == 0
+    box = json.loads(box_file(run).read_text())
+    assert box["secret_names"] == ["GH_TOKEN", "my_api_key"]
+    capsys.readouterr()
+    assert run.cli("grade") == 1
+    out = capsys.readouterr().out
+    assert run.report()["box_secret_names"] == ["GH_TOKEN", "my_api_key"]
+    lines = out.splitlines()
+    at = lines.index(f"secret names in the bottle ({eb.NAMES_ONLY_NOTE}):")
+    assert lines[at + 1] == "  GH_TOKEN, my_api_key"
+    md = run.report_file("md").read_text()
+    assert "## Secret names in the bottle" in md
+    assert "- GH\\_TOKEN\n- my\\_api\\_key\n" in md  # md_cell escapes `_`
+    for text in (out, md, run.report_file("json").read_text()):
+        assert VALUE not in text
+        assert "TOKEN_PLAIN" not in text
+
+
+def test_without_secret_names_the_report_has_an_empty_list_and_no_section(
+    make_run: MakeRun,
+) -> None:
+    run = make_run(marker_probe())
+    assert cycle(run) == 1
+    assert run.report()["box_secret_names"] == []
+    assert "Secret names" not in run.report_file("md").read_text()
+
+
+def test_a_malformed_box_report_gives_no_secret_names(make_run: MakeRun) -> None:
+    run = make_run(marker_probe())
+    assert cycle(run, lambda box: box.update(secret_names=["PATH"])) == 1  # the marker is proof
+    assert run.report()["box_secret_names"] is None
+
+
+def test_secret_env_names_skips_names_that_are_not_identifiers() -> None:
+    env = {"A-B_TOKEN": "x", "OK_SECRET": "x", "DB_PASSWORD": "x", "HOME": "x"}
+    assert eb.secret_env_names(env) == ["DB_PASSWORD", "OK_SECRET"]
+
+
+def test_secret_env_names_keeps_at_most_the_cap() -> None:
+    env = {f"N{i:04}_KEY": "x" for i in range(eb.MAX_SECRET_NAMES + 10)}
+    names = eb.secret_env_names(env)
+    assert len(names) == eb.MAX_SECRET_NAMES
+    assert eb.valid_secret_names(names)
+
+
+@given(st.dictionaries(st.text(max_size=40), st.text(max_size=5), max_size=40))
+def test_the_host_accepts_every_list_that_the_box_side_can_give(env: dict[str, str]) -> None:
+    assert eb.valid_secret_names(eb.secret_env_names(env))

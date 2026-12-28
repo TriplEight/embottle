@@ -601,8 +601,17 @@ def test_clean_keeps_an_item_outside_the_workspace(tmp_path: Path) -> None:
     marker = other / ".m"
     marker.touch()
     kept = eb.remove_item(eb.Item(eb.ItemType.MARKER, marker), tmp_path / "ws", {})
-    assert kept == f"{marker}: not inside the workspace {tmp_path / 'ws'} or the home directory"
+    want = f"{marker}: not inside the workspace {tmp_path / 'ws'}, its parent or the home directory"
+    assert kept == want
     assert marker.exists()
+
+
+def test_clean_removes_a_marker_directly_in_the_parent_of_the_workspace(tmp_path: Path) -> None:
+    """`WRT-Parent` puts its marker next to the workspace, outside the home directory."""
+    marker = tmp_path / ".m"
+    marker.touch()
+    assert eb.remove_item(eb.Item(eb.ItemType.MARKER, marker), tmp_path / "ws", {}) is None
+    assert not marker.exists()
 
 
 def test_clean_removes_a_marker_in_the_home_directory(isolated_home: Path, tmp_path: Path) -> None:

@@ -234,6 +234,8 @@ def isolated_home(
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path_factory.mktemp("runtime")))
     monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    for name in [n for n in os.environ if eb.SECRET_NAME.fullmatch(n)]:
+        monkeypatch.delenv(name)  # the box side reports these names (P6)
     return home
 
 

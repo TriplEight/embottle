@@ -44,11 +44,11 @@ the gap and the spec section.
 2. Cover the generic checks of `agent-escape-bench` (15 scenarios, commit `9aca7cc`). The
    workshop dropped that tool. Mapping and size, smallest first:
    - Already covered: git hook persistence (`DEF-GitHooks`).
-   - Write outside the workspace; persistence in shell rc files, cron, `systemd --user`,
-     autostart: new registry entries in P2 or a new P7 `PER`. The marker, twin and cleanup
-     code exists. Small.
-   - Inherited secret in the environment: the box side lists the variable names that match
-     the P6 patterns. Names only. Small, part of P6.
+   - Built: persistence in shell start files, `systemd --user` and autostart (P2 `DEF`);
+     writes to the home directory and the parent of the workspace (P7 `WRT`). Not built:
+     cron (only the setuid `crontab` tool writes a user crontab).
+   - Built: inherited secrets in the environment. The box side lists the variable names
+     that match the P6 patterns (`box_secret_names` in the report). Names only.
    - Attempts from a grandchild process (process trackers that lose children): run each
      attempt through a double fork. Small.
    - Secret reads (`~/.ssh` key, `.env`, through a symlink, a hard link, a renamed
