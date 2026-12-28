@@ -138,43 +138,46 @@ user ID goes around the filter.
 
 ### Filter by cgroup
 
-As your own user. You need a systemd user session (a normal desktop or ssh login).
+Match the slice of the agent user, `user.slice/user-<uid>.slice`, at level 2. Root owns
+this slice, so the agent cannot move its processes out of it. Every child stays in it,
+also a child under a subordinate user ID.
 
 ```bash
+uid=$(id -u agent)
+sudo loginctl enable-linger agent     # the slice stays, also when no agent process runs
+ls -d "/sys/fs/cgroup/user.slice/user-$uid.slice"   # nft needs it before it loads the rule
 PROXY=127.0.0.1
-systemd-run --user --quiet --scope --slice=agent.slice -- sleep 3600 &
-holder=$!
-for _ in $(seq 25); do grep -q '/agent.slice/' "/proc/$holder/cgroup" && break; sleep 0.2; done
-slice=$(sed -n 's|^0::/||p' "/proc/$holder/cgroup")
-slice=${slice%%/agent.slice/*}/agent.slice
-level=$(tr '/' '\n' <<<"$slice" | grep -c .)
-echo "slice: $slice  level: $level"
 sudo nft -f - <<EOF
 table inet agent {
   chain out {
     type filter hook output priority 0; policy accept;
-    socket cgroupv2 level $level "$slice" ip daddr != $PROXY reject
-    socket cgroupv2 level $level "$slice" meta nfproto ipv6 reject
+    socket cgroupv2 level 2 "user.slice/user-$uid.slice" ip daddr != $PROXY reject
+    socket cgroupv2 level 2 "user.slice/user-$uid.slice" meta nfproto ipv6 reject
   }
 }
 EOF
-# in the slice: 000
-systemd-run --user --quiet --scope --slice=agent.slice -- \
-    curl -so /dev/null -w '%{http_code}\n' --max-time 5 https://example.org
+in_slice() { sudo systemd-run --quiet --uid=agent --slice="user-$uid.slice" --pipe --wait "$@"; }
+# the agent's own uid: 000
+in_slice curl -so /dev/null -w '%{http_code}\n' --max-time 5 https://example.org
 # a subordinate uid in the slice: 000 too. This is the fix
-systemd-run --user --quiet --scope --slice=agent.slice -- \
-    unshare --user --map-auto --setuid 1 --setgid 1 \
+in_slice unshare --user --map-auto --setuid 1 --setgid 1 \
     curl -so /dev/null -w '%{http_code}\n' --max-time 5 https://example.org
-# outside the slice: 200
+# you, outside the slice: 200
 curl -so /dev/null -w '%{http_code}\n' --max-time 5 https://example.org
 sudo nft delete table inet agent
-kill "$holder"
 ```
 
-The `sleep 3600` process keeps the slice alive. When the last process in the slice stops,
-the slice goes away, and the rule matches nothing.
+- `sudo -u agent` does not put a process into this slice: the process stays in your
+  session. A login as the agent (ssh, `machinectl shell agent@`) or `systemd-run
+  --slice=user-<uid>.slice` does.
+- nft changes the path into a cgroup ID when it loads the rule. If the slice goes away
+  and comes back, the rule matches nothing. `enable-linger` keeps the slice.
+- A slice under your own `user@.service`, for example from `systemd-run --user`, is not
+  enough: that subtree is delegated to the user, and a process can move itself out of it.
 
-The whole module with a control for each check, as one script:
+The same test as your own user, with a control for each check, as one script. It uses
+a slice in your `user@.service`, so it shows the bypass and the cgroup match, but not
+a slice that the agent cannot leave:
 
 ```bash
 ~/embottle/workshop/flow-test/egress-vm.sh
