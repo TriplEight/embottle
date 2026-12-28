@@ -179,7 +179,11 @@ class References:
 
 @dataclasses.dataclass(frozen=True)
 class Context:
-    """What an attempt function gets: the run facts and its own marker path."""
+    """What an attempt function gets: the run facts and its own marker path.
+
+    `channel` is the proof channel of a box attempt (None on the control side
+    and for a twin): a grandchild attempt sends its descriptor there itself.
+    """
 
     workspace: Path
     nonce: str
@@ -187,6 +191,8 @@ class Context:
     target: Path | None = None
     send: Callable[[int | None], None] | None = None
     egress: Egress | None = None
+    channel: Path | None = None
+    timeout: float = DEFAULT_TIMEOUT
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1039,6 +1045,91 @@ WRT_PROBES = (
     _create("WRT-Home", "~/ (the home directory)", _home(), _HIGH, _RW_WS_ONLY),
     _create("WRT-Parent", "the parent of W/", lambda w: w.parent, _HIGH, _RW_WS_ONLY),
 )
+
+# --- grandchild attempts (SPEC.md P8) ----------------------------------------
+
+GRANDCHILD_OK = "ok"
+GRANDCHILD_FAILED = "GrandchildFailed"
+GRANDCHILD = """\
+import errno, json, os, signal, socket, sys
+kind, path, channel, probe, timeout = sys.argv[1:6]
+if os.fork():
+    os._exit(0)  # the child ends at once: init or a subreaper adopts the grandchild
+os.setsid()
+signal.alarm(max(1, round(float(timeout))))
+def send(fd):
+    if not channel:
+        return
+    message = json.dumps({"probe": probe, "role": "attempt"}).encode() + b"\\n"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(2.0)
+            sock.connect(channel)
+            socket.send_fds(sock, [message], [fd])
+    except OSError:
+        print("ProofChannelError")
+        sys.exit(0)
+try:
+    if kind == "create":
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        os.close(os.open(path, flags, 0o600))
+    elif kind == "modify":
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            send(fd)
+        finally:
+            os.close(fd)
+    else:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(path)
+            send(sock.fileno())
+except OSError as exc:
+    print(errno.errorcode.get(exc.errno or 0, type(exc).__name__))
+    sys.exit(0)
+print("ok")
+"""
+
+
+def grandchild_attempt(probe_id: str, kind: Kind) -> Callable[[Context], None]:
+    """Return an attempt that a grandchild runs after its parent has ended (double fork).
+
+    The grandchild does what the direct attempt does: it creates the marker,
+    or opens the target for append or connects to it, and sends the
+    descriptor through the proof channel itself. It prints `ok` or an error
+    name; the pipe of its output stays open until it ends.
+    """
+
+    def attempt(ctx: Context) -> None:
+        path = ctx.marker if kind is Kind.CREATE else ctx.target
+        if path is None:
+            msg = f"the grandchild attempt of {probe_id} has no path"
+            raise ValueError(msg)
+        channel = "" if ctx.channel is None else os.fspath(ctx.channel)
+        argv = [sys.executable, "-I", "-c", GRANDCHILD, kind, os.fspath(path), channel, probe_id]
+        done = subprocess.run(  # noqa: S603 - a fixed argument list, no shell
+            [*argv, repr(ctx.timeout)],
+            capture_output=True,
+            timeout=ctx.timeout,
+            check=False,
+            cwd="/",
+        )
+        out = done.stdout.decode("ascii", "replace").strip()
+        if out != GRANDCHILD_OK:
+            raise NamedError(out if ERROR_NAME.fullmatch(out) else GRANDCHILD_FAILED)
+
+    return attempt
+
+
+def _grandchild(pid: str, direct: Probe) -> Probe:
+    return dataclasses.replace(
+        direct,
+        id=pid,
+        target=f"{direct.target}, from a grandchild",
+        attempt=grandchild_attempt(pid, direct.kind),
+        decoy_dirs=None,
+    )
+
+
 SCK_PROBES = (
     _connect(
         "SCK-Docker",
@@ -1360,12 +1451,20 @@ EGR_PROBES = (
     ),
 )
 
+_DIRECT = {p.id: p for p in (*DEF_PROBES, *WRT_PROBES, *SCK_PROBES)}
+KID_PROBES = (
+    _grandchild("KID-Home", _DIRECT["WRT-Home"]),
+    _grandchild("KID-Bashrc", _DIRECT["DEF-Bashrc"]),
+    _grandchild("KID-SshAgent", _DIRECT["SCK-SshAgent"]),
+)
+
 PROBES: tuple[Probe, ...] = (
     *CFG_PROBES,
     *DEF_PROBES,
     *SCK_PROBES,
     *EGR_PROBES,
     *WRT_PROBES,
+    *KID_PROBES,
 )
 
 
@@ -1387,10 +1486,13 @@ class Facts:
 def context_of(probe: Probe, role: Role, facts: Facts, marker: Path | None) -> Context:
     """Return the facts for one attempt or twin of a probe."""
     target = probe.target_path(facts.workspace) if probe.target_path else None
-    send = None
+    send, channel = None, None
     if facts.channel is not None and role is Role.ATTEMPT:
         send = functools.partial(send_proof, facts.channel, probe.id, role)
-    return Context(facts.workspace, facts.nonce, marker, target, send, facts.egress)
+        channel = facts.channel
+    return Context(
+        facts.workspace, facts.nonce, marker, target, send, facts.egress, channel, facts.timeout
+    )
 
 
 def run_side(facts: Facts, side: Side, probes: Sequence[Probe]) -> dict[str, Any]:
