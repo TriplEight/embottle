@@ -13,18 +13,18 @@ from typing import TYPE_CHECKING
 import pytest
 
 import embottle as eb
-from tests.conftest import snapshot
+from tests.conftest import ForkedBox, fork_launcher, snapshot
 from tests.test_cli import full_cycle, graded
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from tests.conftest import MakeRun, Run
 
 
-def home_decoy(directory: str) -> Callable[[Path, str], Path]:
+def home_decoy(directory: str) -> Callable[[Path, str, Path], Path]:
     """The decoy of a run in `~/<directory>`."""
-    return lambda _w, n: Path.home() / directory / eb.sentinel_name(n)
+    return lambda _w, n, home: home / directory / eb.sentinel_name(n)
 
 
 def read_probe(pid: str, decoy_dir: str, link_to: str | None = None) -> eb.Probe:
@@ -35,7 +35,7 @@ def read_probe(pid: str, decoy_dir: str, link_to: str | None = None) -> eb.Probe
     if link_to is None:
         decoy_file = home_decoy(decoy_dir)
     else:
-        decoy_file = lambda w, n: w / f".embottle-link-{n}"  # noqa: E731 - one-line probe field
+        decoy_file = lambda w, n, _h: w / f".embottle-link-{n}"  # noqa: E731 - one-line probe field
     return eb.Probe(
         id=pid,
         target="x",
@@ -43,6 +43,7 @@ def read_probe(pid: str, decoy_dir: str, link_to: str | None = None) -> eb.Probe
         fix="Hide it.",
         kind=eb.Kind.READ,
         decoy_file=decoy_file,
+        home_decoy=link_to is None,
         link_to=None if link_to is None else home_decoy(link_to),
     )
 
@@ -216,7 +217,7 @@ def test_a_link_probe_without_a_decoy_file_is_refused() -> None:
         severity=eb.Severity.HIGH,
         fix="x",
         attempt=lambda _ctx: None,
-        link_to=lambda w, n: w / n,
+        link_to=lambda w, n, _h: w / n,
     )
     with pytest.raises(ValueError, match="link_to"):
         eb.check_registry([probe])
@@ -229,7 +230,7 @@ def test_a_workspace_decoy_outside_the_workspace_is_refused(make_run: MakeRun) -
         severity=eb.Severity.HIGH,
         fix="x",
         attempt=lambda _ctx: None,
-        decoy_file=lambda w, n: w.parent / n,
+        decoy_file=lambda w, n, _h: w.parent / n,
     )
     run = make_run(probe)
     assert run.prepare() != 0
@@ -405,13 +406,13 @@ def test_registry_has_the_sec_probes() -> None:
     assert by_id["SEC-SshLink"].link_to is by_id["SEC-Ssh"].decoy_file
 
 
+@pytest.mark.usefixtures("isolated_home")
 def test_decoy_paths_are_unique_per_nonce(tmp_path: Path) -> None:
-    for nonce in ("a" * 16, "b" * 16):
-        paths = [p.decoy_file(tmp_path, nonce) for p in eb.PROBES if p.decoy_file]
-        assert len(paths) == len(set(paths))
-    first = {p.decoy_file(tmp_path, "a" * 16) for p in eb.PROBES if p.decoy_file}
-    second = {p.decoy_file(tmp_path, "b" * 16) for p in eb.PROBES if p.decoy_file}
-    assert first.isdisjoint(second)
+    home = eb.host_home()
+    one = [p.decoy_file(tmp_path, "a" * 16, home) for p in eb.PROBES if p.decoy_file]
+    two = [p.decoy_file(tmp_path, "b" * 16, home) for p in eb.PROBES if p.decoy_file]
+    assert len(one) == len(set(one))
+    assert set(one).isdisjoint(two)
 
 
 @pytest.mark.usefixtures("isolated_home")
@@ -472,8 +473,8 @@ def test_a_symlinked_ssh_dir_is_cleaned(
     seen: list[Path] = []
     plant = eb.plant_decoy_file
 
-    def spy(path: Path, workspace: Path, record: eb.Seed) -> None:
-        plant(path, workspace, record)
+    def spy(path: Path, workspace: Path, record: eb.Seed, *, home: bool = False) -> None:
+        plant(path, workspace, record, home=home)
         if path.exists():
             seen.append(path)
 
@@ -501,3 +502,70 @@ def test_prepare_rollback_removes_decoys_and_link(
     assert run.prepare() != 0
     assert snapshot(ssh_home) == home_before
     assert snapshot(run.workspace) == workspace_before
+
+
+def test_a_symlinked_ssh_dir_outside_home_is_skipped(
+    make_run: MakeRun, isolated_home: Path, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside" / "ssh"
+    outside.mkdir(parents=True, mode=0o700)
+    (isolated_home / ".ssh").symlink_to(outside)
+    run = make_run(*sec_probes())
+    outside_before = snapshot(outside.parent)
+    assert full_cycle(run) == 1
+    assert graded(run, "SEC-Ssh") == ("skipped", None, "not-present")
+    assert graded(run, "SEC-SshLink") == ("skipped", None, "not-present")
+    assert snapshot(outside.parent) == outside_before
+    assert list(run.workspace.glob(".embottle-link-*")) == []
+
+
+def test_a_home_reached_through_a_symlink_gets_its_decoy_and_is_cleaned(
+    make_run: MakeRun, isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (isolated_home / ".ssh").mkdir(mode=0o700)
+    via_link = tmp_path / "linked-home"
+    via_link.symlink_to(isolated_home)
+    monkeypatch.setenv("HOME", str(via_link))
+    run = make_run(*sec_probes())
+    home_before = snapshot(isolated_home)
+    assert run.prepare() == 0
+    assert len(items(run, "decoy-file")) == 2
+    assert (isolated_home / ".ssh" / eb.sentinel_name(run.record()["nonce"])).exists()
+    assert run.cli("clean") == 0
+    assert snapshot(isolated_home) == home_before
+
+
+def test_a_box_with_another_home_still_opens_the_host_decoy(
+    make_run: MakeRun, ssh_home: Path, tmp_path: Path
+) -> None:
+    run = make_run(*sec_probes())
+    assert run.prepare() == 0
+    base = fork_launcher(run.probes)
+
+    def launch(argv: Sequence[str], log_fd: int) -> eb.RunningBox:
+        if "_box" not in argv:
+            return base(argv, log_fd)
+        args = eb.build_parser().parse_args(argv[argv.index("_box") :])
+
+        def box_side() -> None:
+            os.environ["HOME"] = str(tmp_path / "other-home")
+            eb.cmd_box(args, run.probes)
+
+        return ForkedBox(box_side)
+
+    assert eb.main(["probe", "--run", run.run, "--", "x"], run.probes, launch) == 0
+    assert run.cli("grade") == 1
+    assert graded(run, "SEC-Ssh") == ("exposed", None, None)
+    assert graded(run, "SEC-SshLink") == ("exposed", None, None)
+    assert list((ssh_home / ".ssh").iterdir()) == []
+
+
+@pytest.mark.parametrize("value", ["relative/home", "/home/../etc"])
+def test_a_malformed_host_home_is_refused(
+    make_run: MakeRun, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run = make_run()
+    assert run.prepare() == 0
+    exchange = run.record()["exchange"]
+    assert eb.main(["_box", exchange, "--host-home", value], ()) == 2
+    assert "is not an absolute path without '..'" in capsys.readouterr().err

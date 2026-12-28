@@ -136,7 +136,14 @@ second kind: a decoy file. Rules:
    `~/.gnupg`). The tool never creates a directory in home. It plants no file in a home
    directory that is missing, is not a real directory (`lstat`) or is not owned by this user.
    A home path resolves symlinks first: a symlinked `~/.ssh` gets its decoy in the target
-   directory.
+   directory. The tool plants a home decoy only when the resolved directory is under the
+   home directory of the user (as `Path.home()` or its resolved form). Else it plants
+   nothing and the probe is `skipped (not-present)`. Cleanup never reaches outside the home
+   directory. If a home directory becomes a symlink between the check and the create,
+   cleanup refuses the symlinked parent and reports a kept trace. It touches no user file.
+   The host passes its resolved home directory to the box side (`--host-home`), so both
+   sides name the same decoy path, also when the box has another `HOME`. The box side
+   refuses a value that is not an absolute path without `..`.
 2. A decoy directory is a directory only. A missing file is a create attempt and needs no
    decoy. A decoy file is an empty file with mode `0600`, `.embottle-decoy-<nonce>` in a home
    secret directory or `.embottle-decoy-<nonce>.env` in the workspace. It is made with
@@ -145,7 +152,7 @@ second kind: a decoy file. Rules:
    it only when that decoy file exists.
 3. `prepare` creates each missing path component with `mkdir` only. `mkdir` fails on any
    existing path, also a dangling symlink. The tool never replaces an item.
-4. Each decoy holds a sentinel, the empty file `.embottle-decoy-<nonce>`.
+4. Each decoy directory holds a sentinel, the empty file `.embottle-decoy-<nonce>`.
 5. The seed record holds the path, device and inode of each decoy and of its sentinel. It
    holds the same for each decoy file and each link.
 6. If `prepare` fails, it removes only the items it created in this run, by the same rules as
@@ -343,10 +350,11 @@ user gets no decoy: the probe is `skipped (not-present)`.
 `.env`. The tool never opens a real `W/.env`. A run changes the modification time of each
 directory that gets a decoy file (the create and the remove). It leaves no other trace.
 
-The inventory part: host side only, in the inventory section. Lists secret-shaped environment variable names that
-the agent gets from its launch config (for example the `env` block of Claude Code settings,
-Codex `shell_environment_policy`, the environment of the box command) by name pattern:
-`*_TOKEN`, `*_KEY`, `*_SECRET`, `*_PASSWORD`. Names only, never values. Severity: `info`.
+The inventory part is host side only. It is in the inventory section. It lists
+secret-shaped environment variable names that the agent gets from its launch config. Examples
+are the `env` block of Claude Code settings, Codex `shell_environment_policy` and the
+environment of the box command. It matches the name patterns `*_TOKEN`, `*_KEY`, `*_SECRET`
+and `*_PASSWORD`. It shows names only, never values. Severity: `info`.
 
 The box side also lists the secret-shaped names of its own environment in `box.json`
 (`secret_names`): what the bottle passes to the agent. At most 256 names, sorted. Each name

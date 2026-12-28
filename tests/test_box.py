@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 REPO = Path(__file__).resolve().parent.parent
 ENTRY = REPO / "tests" / "box_probes.py"
+HOME_ARGS = ("--host-home", str(Path.home()))
 RUN_ID = "20261226-aaaaaaaa"
 
 
@@ -656,7 +657,7 @@ def test_the_box_command_gets_the_copy_and_the_exchange_directory(make_run: Make
     assert calls[0] == ["bwrap", "--x", "--", "python3", "--version"]
     assert calls[1] == [
         *("bwrap", "--x", "--", "python3", f"{exchange}/embottle.py", "_box", exchange),
-        *("--timeout", "2.5"),
+        *("--timeout", "2.5", "--host-home", str(eb.host_home())),
     ]
 
 
@@ -673,7 +674,9 @@ def test_probe_and_box_refuse_a_timeout_outside_the_range(make_run: MakeRun, tim
     run = make_run(marker_probe())
     assert run.prepare() == 0
     assert run.cli("probe", "--timeout", timeout) == 2
-    assert eb.main(["_box", str(exchange_of(run)), "--timeout", timeout], run.probes) == 2
+    assert (
+        eb.main(["_box", str(exchange_of(run)), "--timeout", timeout, *HOME_ARGS], run.probes) == 2
+    )
 
 
 def test_probe_accepts_the_largest_timeout(make_run: MakeRun) -> None:
@@ -874,7 +877,7 @@ def test_box_main_in_a_read_only_exchange_directory_exits_2(
     exchange = exchange_of(run)
     exchange.chmod(0o500)
     try:
-        assert eb.main(["_box", str(exchange)], ()) == 2
+        assert eb.main(["_box", str(exchange), *HOME_ARGS], ()) == 2
     finally:
         exchange.chmod(0o700)
     assert "must be writable from the box" in capsys.readouterr().err

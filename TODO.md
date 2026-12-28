@@ -20,9 +20,9 @@ the gap and the spec section.
    exchange directory, and the box reads them from there.
 4. P5 twin: the default marker twin, not "the connection to the proof channel itself"
    (SPEC 7, P5).
-5. P6 `SEC` inventory is partial: `inventory` lists secret-shaped names of the `env` blocks of Claude
-   Code settings and of MCP servers. Not yet: Codex `shell_environment_policy`, the
-   environment of the box command.
+5. P6 `SEC` inventory is partial: `inventory` lists secret-shaped names of the `env` blocks
+   of Claude Code settings and of MCP servers. Not yet: Codex `shell_environment_policy`,
+   the environment of the box command.
 6. P3 in the run report: `inventory` is a separate command. The report section "Runs outside
    the bottle" (SPEC 8.2, 8.3) is not built.
 7. `inventory` marks Codex and OpenCode MCP servers as `outside: unknown`. Check each agent's

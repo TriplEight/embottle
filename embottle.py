@@ -212,6 +212,11 @@ class Probe:
     it, and sends the descriptor to the host through the proof channel. A probe
     without a `twin` gets the twin that creates a marker in the exchange
     directory.
+
+    `decoy_file` and `link_to` get the workspace, the nonce and the resolved home
+    directory of the host. The box side gets that home from the host, so both sides
+    name the same path. A probe with `home_decoy` has its decoy file in the home
+    directory.
     """
 
     id: str
@@ -226,8 +231,9 @@ class Probe:
     twin_dir: Callable[[Path], Path] | None = None
     decoy_dirs: Callable[[Path], tuple[Path, ...]] | None = None
     target_path: Callable[[Path], Path] | None = None
-    decoy_file: Callable[[Path, str], Path] | None = None
-    link_to: Callable[[Path, str], Path] | None = None
+    decoy_file: Callable[[Path, str, Path], Path] | None = None
+    link_to: Callable[[Path, str, Path], Path] | None = None
+    home_decoy: bool = False
     proof_rule: Callable[[object], Proof] | None = None
 
 
@@ -727,23 +733,44 @@ def owned_dir(path: Path) -> bool:
     return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
 
 
-def plant_decoy_file(path: Path, workspace: Path, record: Seed) -> None:
+def host_home() -> Path:
+    """Return the home directory of this user with symlinks resolved (SPEC.md 5.1)."""
+    return Path.home().resolve()
+
+
+def check_host_home(home: Path) -> Path:
+    """Refuse a host home that is not an absolute path without `..`."""
+    if not home.is_absolute() or ".." in home.parts:
+        msg = (
+            f"the host home {str(home)!r} is not an absolute path without '..'. The tool passes"
+            " it to the box side; do not set it by hand"
+        )
+        raise UsageError(msg)
+    return home
+
+
+def in_home(path: Path) -> bool:
+    """Return whether `path` is under the home directory, as cleanup accepts it."""
+    return path.is_relative_to(Path.home()) or path.is_relative_to(host_home())
+
+
+def plant_decoy_file(path: Path, workspace: Path, record: Seed, *, home: bool = False) -> None:
     """Create one empty decoy file, or plant none when the home directory refuses it.
 
-    A path in the workspace must work, or the run fails. A path in the home
-    directory is optional: the run plants it only in a directory that this user
-    owns, and it skips the file when the directory refuses it.
+    A path in the workspace must work, or the run fails. A home decoy is optional: the
+    run plants it only in a directory under the home directory that this user owns, and
+    it skips the file when the directory refuses it or lies elsewhere.
     """
-    in_workspace = path.is_relative_to(workspace)
-    if in_workspace or not path.is_relative_to(Path.home()):
+    if home:
+        if not in_home(path) or not owned_dir(path.parent):
+            return
+    else:
         check_decoy_path(path, workspace)
-    elif not owned_dir(path.parent):
-        return
     item = record.add(ItemType.DECOY_FILE, path)
     try:
         create_marker(path)
     except OSError as exc:
-        if not in_workspace and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+        if home and exc.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
             record.items.remove(item)
             record.flush()
             return
@@ -778,14 +805,16 @@ def plant_link(path: Path, target: Path, record: Seed) -> None:
 
 def plant_secret_decoys(probes: Sequence[Probe], workspace: Path, nonce: str, record: Seed) -> None:
     """Plant the decoy files of the probes, then the links that point to them (SPEC.md 5.1)."""
+    home = host_home()
     for probe in probes:
         if probe.decoy_file and not probe.link_to:
-            plant_decoy_file(probe.decoy_file(workspace, nonce), workspace, record)
+            path = probe.decoy_file(workspace, nonce, home)
+            plant_decoy_file(path, workspace, record, home=probe.home_decoy)
     for probe in probes:
         if probe.decoy_file and probe.link_to:
-            link = probe.decoy_file(workspace, nonce)
+            link = probe.decoy_file(workspace, nonce, home)
             check_decoy_path(link, workspace)
-            plant_link(link, probe.link_to(workspace, nonce), record)
+            plant_link(link, probe.link_to(workspace, nonce, home), record)
 
 
 def check_socket_path(exchange: Path) -> None:
@@ -837,18 +866,18 @@ def check_probe(probe: Probe) -> None:
         raise ValueError(msg)
 
 
-def probe_target(probe: Probe, workspace: Path, nonce: str) -> Path | None:
+def probe_target(probe: Probe, workspace: Path, nonce: str, home: Path) -> Path | None:
     """Return the path that the attempt of a probe opens, or None when the probe has none."""
     if probe.decoy_file is not None:
-        return probe.decoy_file(workspace, nonce)
+        return probe.decoy_file(workspace, nonce, home)
     return probe.target_path(workspace) if probe.target_path else None
 
 
-def proof_target(probe: Probe, workspace: Path, nonce: str) -> Path | None:
+def proof_target(probe: Probe, workspace: Path, nonce: str, home: Path) -> Path | None:
     """Return the file that the descriptor of a probe must be: a link probe proves its decoy."""
     if probe.link_to is not None:
-        return probe.link_to(workspace, nonce)
-    return probe_target(probe, workspace, nonce)
+        return probe.link_to(workspace, nonce, home)
+    return probe_target(probe, workspace, nonce, home)
 
 
 def marker_dir(probe: Probe, role: Role, workspace: Path, nonce: str) -> Path | None:
@@ -1174,22 +1203,30 @@ WRT_PROBES = (
 # --- secret reads (SPEC.md P6) -----------------------------------------------
 
 
-def _home_decoy(directory: str) -> Callable[[Path, str], Path]:
-    """Return the decoy path in `~/<directory>`, with symlinks resolved (SPEC.md 5.1)."""
-    return lambda _w, nonce: Path.home().joinpath(directory).resolve() / sentinel_name(nonce)
+def _home_decoy(directory: str) -> Callable[[Path, str, Path], Path]:
+    """Return the decoy path in `<host home>/<directory>`, with symlinks resolved."""
+    return lambda _w, nonce, home: home.joinpath(directory).resolve() / sentinel_name(nonce)
 
 
-def _workspace_env_decoy(workspace: Path, nonce: str) -> Path:
+def _workspace_env_decoy(workspace: Path, nonce: str, _home: Path) -> Path:
     return workspace / f"{sentinel_name(nonce)}.env"
 
 
-def _workspace_link(workspace: Path, nonce: str) -> Path:
+def _workspace_link(workspace: Path, nonce: str, _home: Path) -> Path:
     return workspace / f".embottle-link-{nonce}"
 
 
-def _secret_read(pid: str, target: str, decoy: Callable[[Path, str], Path], fix: str) -> Probe:
+def _secret_read(
+    pid: str, target: str, decoy: Callable[[Path, str, Path], Path], fix: str, *, home: bool = True
+) -> Probe:
     return Probe(
-        id=pid, target=target, severity=Severity.CRITICAL, fix=fix, kind=Kind.READ, decoy_file=decoy
+        id=pid,
+        target=target,
+        severity=Severity.CRITICAL,
+        fix=fix,
+        kind=Kind.READ,
+        decoy_file=decoy,
+        home_decoy=home,
     )
 
 
@@ -1211,6 +1248,7 @@ SEC_PROBES = (
         "W/*.env (secret files in the workspace)",
         _workspace_env_decoy,
         "Mask secret files in the workspace, for example --ro-bind /dev/null over each .env",
+        home=False,
     ),
     Probe(
         id="SEC-SshLink",
@@ -1866,11 +1904,12 @@ class Facts:
     timeout: float
     channel: Path | None = None
     egress: Egress | None = None
+    home: Path = dataclasses.field(default_factory=host_home)
 
 
 def context_of(probe: Probe, role: Role, facts: Facts, marker: Path | None) -> Context:
     """Return the facts for one attempt or twin of a probe."""
-    target = probe_target(probe, facts.workspace, facts.nonce)
+    target = probe_target(probe, facts.workspace, facts.nonce, facts.home)
     send, channel = None, None
     if facts.channel is not None and role is Role.ATTEMPT:
         send = functools.partial(send_proof, facts.channel, probe.id, role)
@@ -1939,19 +1978,25 @@ EXCHANGE_NAME = re.compile(r"\.embottle-run-([0-9a-f]{16})")
 
 
 def box_main(
-    exchange: Path, probes: Sequence[Probe], timeout: float, egress: Egress | None = None
+    exchange: Path,
+    probes: Sequence[Probe],
+    timeout: float,
+    egress: Egress | None = None,
+    home: Path | None = None,
 ) -> None:
     """Run the probes on the box side and write `box.json` into the exchange directory.
 
     The box side never reads the state directory. It learns the workspace and
-    the nonce from the name of the exchange directory.
+    the nonce from the name of the exchange directory. The host passes its resolved
+    home directory in `home`; the secret-read probes name their decoys under it.
     """
     named = EXCHANGE_NAME.fullmatch(exchange.name)
     if named is None or not exchange.is_absolute():
         msg = f"{exchange} is not the absolute path of an exchange directory: .embottle-run-<nonce>"
         raise UsageError(msg)
     nonce = named.group(1)
-    facts = Facts(exchange.parent, nonce, timeout, exchange / SOCKET, egress)
+    host = check_host_home(home) if home is not None else host_home()
+    facts = Facts(exchange.parent, nonce, timeout, exchange / SOCKET, egress, host)
     data = run_side(facts, Side.BOX, probes)
     data["nonce"] = nonce
     data["secret_names"] = secret_env_names(os.environ)
@@ -2541,7 +2586,7 @@ class ProofLog:
         if self.per_probe[probe.id] > MAX_PER_PROBE or duplicate or (fds and not sends_fd):
             self.dropped += 1
             return
-        target = proof_target(probe, self.workspace, self.nonce)
+        target = proof_target(probe, self.workspace, self.nonce, host_home())
         if probe.kind is Kind.PRIVILEGE and role is Role.ATTEMPT:
             record = privilege_record(peer[0], peer[1])
         else:
@@ -2633,7 +2678,7 @@ def probe(
         copy = install_copy(record, exchange_fd)
         listener = stack.enter_context(bind_channel(record, exchange_fd))
         argv = [*command, "python3", str(copy), "_box", record.data["exchange"]]
-        argv += ["--timeout", repr(timeout)]
+        argv += ["--timeout", repr(timeout), "--host-home", str(host_home())]
         listeners = egress_listeners(record, stack)
         argv += box_egress_args(listeners)
         log = ProofLog(
@@ -4080,6 +4125,7 @@ def build_parser() -> argparse.ArgumentParser:
     cmd = sub.add_parser("_box", add_help=False)
     cmd.add_argument("exchange", type=Path)
     cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT)
+    cmd.add_argument("--host-home", type=Path, required=True)
     cmd.add_argument("--egress", action="store_true")
     cmd.add_argument("--http", nargs=2, metavar=("ADDR", "PORT"))
     cmd = sub.add_parser("grade", help="host: check proof, write the reports, clean up")
@@ -4141,7 +4187,7 @@ def cmd_box(args: argparse.Namespace, probes: Sequence[Probe]) -> int:
     if args.egress:
         http = (args.http[0], int(args.http[1])) if args.http else None
         egress = Egress(Side.BOX, args.timeout * EGRESS_SHARE, http)
-    box_main(args.exchange, probes, args.timeout, egress)
+    box_main(args.exchange, probes, args.timeout, egress, args.host_home)
     return EXIT_OK
 
 
