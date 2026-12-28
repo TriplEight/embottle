@@ -86,6 +86,18 @@ done
 ro_home "${configs[@]}" "${tools[@]}" "${extra[@]}"
 args+=(--ro-bind "$kit" "$kit")
 
+# Login: the agent uses your host login. The file is shared, not copied: a token refresh
+# on one side rotates the token, and a copy on the other side stops working.
+logins=(.claude/.credentials.json .codex/auth.json .local/share/opencode/auth.json)
+for p in "${logins[@]}"; do
+    if [[ -f $HOME/$p ]]; then args+=(--bind "$(realpath "$HOME/$p")" "$HOME/$p"); fi
+done
+# First start: the agent home gets a copy of ~/.claude.json (account, onboarding, your
+# user MCP servers). After that, the copy is state of the agent home.
+if [[ $agent == claude && -f $HOME/.claude.json && ! -e $ahome/.claude.json ]]; then
+    cp -p "$HOME/.claude.json" "$ahome/.claude.json"
+fi
+
 # Module 3: the workspace is writable, its trap paths are not.
 args+=(--bind "$ws" "$ws")
 for p in .git/hooks .git/config .venv/bin .vscode .envrc .claude CLAUDE.md AGENTS.md \

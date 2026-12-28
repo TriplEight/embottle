@@ -251,19 +251,24 @@ cd ~/embottle/lab
 ~/embottle/workshop/agent.sh -- claude      # or: codex, opencode
 ```
 
-- The agent gets its own home: `~/.local/state/embottle-agent/home/<agent>`. Its state and
-  its login are there. Your home, your `~/.ssh` and your host login are not in the bottle.
-- First start: log in inside the bottle. Claude Code: `/login`, open the link in your
-  browser, paste the code. opencode: `--allow` the host of your model provider and
-  `--env` its key, for example `--allow api.anthropic.com --env ANTHROPIC_API_KEY`.
-  Codex: `--env OPENAI_API_KEY`. The Codex login in the browser is not tested.
+- The agent gets its own home: `~/.local/state/embottle-agent/home/<agent>`, for its
+  state. Your home and your `~/.ssh` are not in the bottle.
+- The agent uses your host login. `agent.sh` shares the login file with the bottle
+  (`~/.claude/.credentials.json`, `~/.codex/auth.json`,
+  `~/.local/share/opencode/auth.json`); it does not copy it. On the first start, the
+  agent home gets a copy of `~/.claude.json`: your account, onboarding and user MCP
+  servers. Not tested yet: a token refresh inside the bottle. If the agent asks for a
+  login later, log in inside the bottle.
+- opencode with an API key: `--allow` the host of your model provider and `--env` its
+  key, for example `--allow api.anthropic.com --env ANTHROPIC_API_KEY`.
 - Your configs are read-only in the bottle: `~/.claude/settings.json`, `CLAUDE.md`,
   agents, skills, hooks, plugins, `~/.codex/config.toml`, `~/.config/opencode`. Edit
   them outside the bottle and keep them in git. `agent.sh` warns about each config that
   is not in a git repository.
 - The network is empty. An allow-list proxy outside is the only way out, HTTPS only, and
   it resolves DNS outside. Each agent has its login and model hosts on the list.
-- An MCP server or a plugin needs its key and its host: `--env NAME --allow HOST`. Hosts
+- An MCP server or a plugin needs its key and its host: `--env NAME --allow HOST`. An MCP
+  server that starts with `npx` also needs `--allow registry.npmjs.org`. Hosts
   that you always need go into `~/.config/embottle-agent/allow`, one per line (in git).
 - Gmail, Drive and other connectors are off. For one session only: `--connectors`
   (claude.ai connectors), or `--allow` the host of the service.
