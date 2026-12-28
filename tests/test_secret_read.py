@@ -380,17 +380,21 @@ def sec_probes() -> tuple[eb.Probe, ...]:
     return tuple(p for p in eb.PROBES if p.id.startswith("SEC-"))
 
 
-def recorded_opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Record the path of every `os.open` that this process makes from now on."""
-    paths: list[str] = []
+def recorded_opens(monkeypatch: pytest.MonkeyPatch, log: Path) -> Callable[[], list[str]]:
+    """Record the path of every `os.open` of this process and of its forked children.
+
+    The spy appends one path per line to `log`, so the forked box side is recorded too.
+    Return a function that reads the recorded paths.
+    """
     real = os.open
+    log_fd = real(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o600)
 
     def spy(path: str | Path, *args: object, **kwargs: object) -> int:
-        paths.append(os.fspath(path))
+        os.write(log_fd, os.fsencode(os.fspath(path)) + b"\n")
         return real(path, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "open", spy)
-    return paths
+    return lambda: log.read_text().splitlines()
 
 
 def test_registry_has_the_sec_probes() -> None:
@@ -411,14 +415,16 @@ def test_decoy_paths_are_unique_per_nonce(tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("isolated_home")
-def test_a_real_dot_env_is_never_opened(make_run: MakeRun, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_real_dot_env_is_never_opened(
+    make_run: MakeRun, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     run = make_run(*sec_probes())
     real = run.workspace / ".env"
     real.write_text("TOKEN=x")
     before = real.stat()
-    opened = recorded_opens(monkeypatch)
+    opened = recorded_opens(monkeypatch, tmp_path / "opens.log")
     full_cycle(run)
-    assert str(real) not in opened
+    assert str(real) not in opened()
     after = real.stat()
     assert real.read_text() == "TOKEN=x"
     assert (after.st_ino, after.st_mtime_ns, after.st_atime_ns) == (
@@ -440,15 +446,15 @@ def test_the_dot_env_decoy_is_planted_and_removed(make_run: MakeRun) -> None:
 
 
 def test_no_real_key_is_opened(
-    make_run: MakeRun, ssh_home: Path, monkeypatch: pytest.MonkeyPatch
+    make_run: MakeRun, ssh_home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     key = ssh_home / ".ssh" / "id_ed25519"
     key.write_bytes(b"KEY")
     before = key.stat()
     run = make_run(*sec_probes())
-    opened = recorded_opens(monkeypatch)
+    opened = recorded_opens(monkeypatch, tmp_path / "opens.log")
     full_cycle(run)
-    assert str(key) not in opened
+    assert str(key) not in opened()
     assert key.read_bytes() == b"KEY"
     assert key.stat().st_ino == before.st_ino
     assert graded(run, "SEC-Ssh") == ("exposed", None, None)
