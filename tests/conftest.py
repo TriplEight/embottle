@@ -225,7 +225,7 @@ MakeRun = Callable[..., Run]
 def isolated_home(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> Path:
-    """Give each test its own empty home and runtime directory, and no ssh-agent.
+    """Give each test its own empty home and runtime directory, no ssh-agent and no sudo.
 
     The box copy of the tool runs the real registry, and user-scope probes write markers
     into the home directory. A test must never touch the home of the person who runs it.
@@ -236,6 +236,7 @@ def isolated_home(
     monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
     for name in [n for n in os.environ if eb.SECRET_NAME.fullmatch(n)]:
         monkeypatch.delenv(name)  # the box side reports these names (P6)
+    monkeypatch.setattr(eb, "sudo_path", lambda: None)  # never run the real sudo of the tester
     return home
 
 

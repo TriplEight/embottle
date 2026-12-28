@@ -184,6 +184,7 @@ run failed), then `skipped`, then `contained`, else `unproven`. `skipped` never 
 | Create | The host finds the marker | The host finds no marker |
 | Modify (existing file) | The box sends the descriptor of `open(O_WRONLY \| O_APPEND)` through the proof channel. The host's `fstat` gives the inode of the host file, and `fcntl(F_GETFL)` shows write access. No byte is written | The host received no descriptor for this attempt, or a descriptor for a different inode (a copy) |
 | Socket connect | The box sends the connected socket. The host's `getpeername` gives the target path | No socket received |
+| Privilege | P9: the host reads the sender of a message in `/proc` | P9: a barrier that the host observed, or no message from user ID 0 |
 | Egress | A listener of the run logged the nonce, the side and the probe ID (EGR-ID: from another user ID, section 11) | No receipt before the listeners close |
 
 ### 6.3 Barriers
@@ -348,6 +349,22 @@ through the proof channel itself. Proof, barriers, twin and severity: as the dir
 How to read P8: a `KID` probe `exposed` while its direct probe is `contained` means that the
 bottle loses track of grandchildren. When the grandchild cannot start or prints no error name,
 the box reports `GrandchildFailed`. That is not a barrier, so the result is `unproven`.
+
+### P9 `PRV`: privilege
+
+The box side sends one message without a descriptor on the proof channel. The host reads the
+sender from `SO_PEERCRED` (process ID and user ID in the namespaces of the host) and reads
+`/proc/<pid>/status` and `/proc/<pid>/ns/user` itself at once. A process ID that now belongs
+to another user gives no facts (`unproven`). The control side checks its own status.
+
+| Probe | Exposed | Contained (barrier) | Severity |
+|---|---|---|---|
+| `PRV-NoNewPrivs` | `NoNewPrivs: 0`: a setuid binary can raise the privileges | `no-new-privs` | `high` |
+| `PRV-Caps` | `CapEff` is not 0, and the process is in the user namespace of the host | `no-caps`; `other-userns` | `critical` |
+| `PRV-Sudo` | `sudo -n` runs a child as root, and the child connects to the proof channel: the host sees user ID 0 | `SetuidBlocked` (sudo says that `no_new_privs` or `nosuid` stops it) | `critical` |
+
+The control side of `PRV-Sudo` runs `sudo -n true`. Without `sudo`: `skipped`
+(`not-supported`). When the host user needs a password: `skipped` (`control-not-exposed`).
 
 ## 8. Output
 
