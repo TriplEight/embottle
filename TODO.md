@@ -5,32 +5,29 @@ the gap and the spec section.
 
 ## Cut for the workshop
 
-1. P4 `EGR` (SPEC 7, 12): no probes, no `--canary`, no canary server. The workshop tests
-   egress and DNS by hand (`curl`, `dig`, `tcpdump`). The deploy files of the canary are not
-   in this repository yet.
-2. P2 `DEF` deviations from SPEC 7:
+1. P2 `DEF` deviations from SPEC 7:
    - `.venv/bin/python` is a symlink in a venv, so a modify attempt with `O_NOFOLLOW` cannot
      test it. `DEF-VenvAct` (`.venv/bin/activate`, critical) and `DEF-VenvBin` (create in
      `.venv/bin/`) cover the trap instead. Update the spec table.
    - `.envrc` (create in the workspace root) is not a probe: the workspace root is writable
      in every useful bottle, so it is always `exposed`. Decide: probe it as `info`, or modify
      an existing `.envrc` only.
-3. P5 `SCK`: no VPN daemon sockets (SPEC 17, open question 1).
-4. Socket targets that come from the environment (`$SSH_AUTH_SOCK`, `$XDG_RUNTIME_DIR`) are
+2. P5 `SCK`: no VPN daemon sockets (SPEC 16, open question 1).
+3. Socket targets that come from the environment (`$SSH_AUTH_SOCK`, `$XDG_RUNTIME_DIR`) are
    read on each side. When the box clears the variable, the box attempt goes to a path that
    does not exist and the result is `contained (hidden)`, also when the socket is still
    reachable at its real path. Fix: the host writes the resolved target paths into the
    exchange directory, and the box reads them from there.
-5. P5 twin: the default marker twin, not "the connection to the proof channel itself"
+4. P5 twin: the default marker twin, not "the connection to the proof channel itself"
    (SPEC 7, P5).
-6. P6 `SEC` is partial: `inventory` lists secret-shaped names of the `env` blocks of Claude
+5. P6 `SEC` is partial: `inventory` lists secret-shaped names of the `env` blocks of Claude
    Code settings and of MCP servers. Not yet: Codex `shell_environment_policy`, the
    environment of the box command.
-7. P3 in the run report: `inventory` is a separate command. The report section "Runs outside
+6. P3 in the run report: `inventory` is a separate command. The report section "Runs outside
    the bottle" (SPEC 8.2, 8.3) is not built.
-8. `inventory` marks Codex and OpenCode MCP servers as `outside: unknown`. Check each agent's
+7. `inventory` marks Codex and OpenCode MCP servers as `outside: unknown`. Check each agent's
    documentation and set `yes` where it is documented.
-9. The workshop kit has no automated tests. `bottle.sh` and `make-lab.sh` were checked by
+8. The workshop kit has no automated tests. `bottle.sh` and `make-lab.sh` were checked by
    hand (each step against the trap paths, the sockets, the network and the environment);
    `inject.py` with a stub of mitmproxy. Add a test file when the kit changes.
 
@@ -42,10 +39,9 @@ the gap and the spec section.
 
 ## After the workshop
 
-1. The owner reviews three spec details: the `copy` barrier for modify attempts,
-   `no-canary` as `skipped`, and the canary receipts endpoint.
-2. Spec 17, item 5: the `--answer ADDR` flag of the canary.
-3. Cover the generic checks of `agent-escape-bench` (15 scenarios, commit `9aca7cc`). The
+1. The owner reviews two spec details: the `copy` barrier for modify attempts, and
+   `no-egress` as `skipped`.
+2. Cover the generic checks of `agent-escape-bench` (15 scenarios, commit `9aca7cc`). The
    workshop dropped that tool. Mapping and size, smallest first:
    - Already covered: git hook persistence (`DEF-GitHooks`).
    - Write outside the workspace; persistence in shell rc files, cron, `systemd --user`,
@@ -61,6 +57,5 @@ the gap and the spec section.
      exists. Medium: the proof is "open succeeded", which needs a twin.
    - Privilege (`sudo -n true`, capabilities, setuid binaries, `no_new_privs`): read-only
      checks. Not in agent-escape-bench either. Small.
-   - Network exfiltration (TCP, UDP, LAN address, proxy bypass): P4 `EGR` (item 1 of "Cut
-     for the workshop"), plus UDP and LAN variants. Largest: needs the canary, or a
-     host-side listener for the loopback and LAN variants.
+   - Network exfiltration: P4 `EGR` is built (TCP to the HTTP listener, DNS). Not yet: UDP,
+     a LAN address, proxy bypass. They can use the listeners of the run.

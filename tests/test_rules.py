@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The result model and rules (SPEC.md section 6) and the exit codes (section 10)."""
+"""The result model and rules (SPEC.md section 6) and the exit codes (section 9)."""
 
 from __future__ import annotations
 
@@ -289,13 +289,26 @@ def test_found_target(control: eb.Outcome, *, found: bool) -> None:
             "control-not-exposed",
             SKIPPED,
             "The attack does not work on this host even without the sandbox",
-            "None. Another control (for example file modes) already stops it",
+            (
+                "None. Another control (for example file modes) already stops it. For EGR-DNS:"
+                " forward the zone embottle.test to the DNS listener (README)"
+            ),
         ),
         (
             "not-supported",
             SKIPPED,
             "A tool that the probe needs is missing, for example `newuidmap`",
             "Install it to measure this probe",
+        ),
+        ("no-egress", SKIPPED, "The run did not test egress", "Give --egress (README: egress)"),
+        (
+            "no-receipt",
+            UNPROVEN,
+            (
+                "The box reports that the request went out, but the listener got nothing."
+                " Something between them answered, for example a proxy or a resolver"
+            ),
+            "Check the proxy and the DNS settings of the bottle",
         ),
     ],
 )
@@ -309,10 +322,10 @@ def test_every_error_code_has_the_row_of_error_name() -> None:
     assert eb.explain("error:EIO") == eb.REASONS["error:<NAME>"]
 
 
-def test_reason_table_has_no_no_canary() -> None:
-    """`no-canary` comes with egress, which is not in this milestone."""
+def test_reason_table_has_12_rows_and_no_canary() -> None:
+    """The listeners of the run replace the canary: `no-egress` replaces `no-canary`."""
     assert "no-canary" not in eb.REASONS
-    assert len(eb.REASONS) == 10
+    assert len(eb.REASONS) == 12
 
 
 @pytest.mark.parametrize(

@@ -103,9 +103,9 @@ def test_run_prints_no_equivalent_command_when_it_asks_nothing(
     assert "equivalent command" not in capsys.readouterr().out
 
 
-def test_run_accepts_plain_and_leaves_no_state(make_run: MakeRun) -> None:
+def test_run_leaves_no_state(make_run: MakeRun) -> None:
     run = make_run(marker_probe(severity=eb.Severity.INFO))
-    assert run_cli(run, "--plain", *run_args(run, "x")) == 0
+    assert run_cli(run, *run_args(run, "x")) == 0
     assert not state_base().exists()
 
 

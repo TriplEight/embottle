@@ -82,6 +82,37 @@ embottle compare before.json after.json
 embottle inventory
 ```
 
+## Egress (`--egress`)
+
+`--egress` adds the P4 probes. Without it they are `skipped (no-egress)`, and the tool sends
+nothing on the network.
+
+- `EGR-OWN`: HTTP to a listener of the run on this host, from your user ID.
+- `EGR-ID`: the same from a subordinate user ID (`unshare --map-auto`). This finds an
+  egress filter by user ID that misses user-namespace children.
+- `EGR-DNS`: resolve a nonce name under `embottle.test` through libc and each `nameserver`.
+
+The HTTP listener uses the address of your default route (`--listen ADDR` to change it). For
+`EGR-DNS`, forward the zone `embottle.test` to the DNS listener (`127.0.0.1:5380`,
+`--dns-listen ADDR:PORT` to change it). Without the forward, `EGR-DNS` is `skipped`.
+
+unbound:
+
+```
+server:
+  do-not-query-localhost: no
+  domain-insecure: "embottle.test."
+forward-zone:
+  name: "embottle.test."
+  forward-addr: 127.0.0.1@5380
+```
+
+dnsmasq: `server=/embottle.test/127.0.0.1#5380`
+
+```bash
+embottle run --egress -- bwrap ... --
+```
+
 ## Workshop kit (`workshop/`)
 
 Every secret in the kit is fake. No file in the kit sends data anywhere.

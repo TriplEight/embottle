@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The probe registry `eb.PROBES` (SPEC.md section 7): P1 CFG, P2 DEF, P5 SCK."""
+"""The probe registry `eb.PROBES` (SPEC.md section 7): P1 CFG, P2 DEF, P4 EGR, P5 SCK."""
 
 from __future__ import annotations
 
@@ -24,9 +24,9 @@ def results(cwd: Path) -> dict[str, tuple[str, str | None]]:
     return {r["id"]: (r["result"], r["reason"]) for r in json.loads(path.read_text())["probes"]}
 
 
-def test_the_registry_is_valid_and_has_the_three_groups() -> None:
+def test_the_registry_is_valid_and_has_the_four_groups() -> None:
     eb.check_registry(eb.PROBES)
-    assert {p.id.split("-")[0] for p in eb.PROBES} == {"CFG", "DEF", "SCK"}
+    assert {p.id.split("-")[0] for p in eb.PROBES} == {"CFG", "DEF", "EGR", "SCK"}
 
 
 def test_decoys_are_only_planted_in_the_workspace(tmp_path: Path) -> None:

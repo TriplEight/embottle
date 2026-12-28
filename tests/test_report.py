@@ -32,7 +32,6 @@ REPORT_KEYS = {
     "box_command",
     "box_origin",
     "workspace",
-    "djinn",
     "proof_channel",
     "kept_traces",
     "probes",
@@ -47,6 +46,7 @@ PROBE_KEYS = {
     "severity",
     "fix",
     "references",
+    "via",
 }
 
 
@@ -102,7 +102,6 @@ def test_report_json_has_the_fields_of_spec_8_2(make_run: MakeRun) -> None:
     assert set(report["host"]) == {"kernel", "landlock_abi"}
     assert report["proof_channel"] == {"messages": 0, "dropped": 0}
     assert report["kept_traces"] == []
-    assert report["djinn"] == {"stage": 4, "label": eb.DJINN_LABELS[4]}
     assert set(report["probes"][0]) == PROBE_KEYS
     assert set(report["probes"][0]["references"]) == {"nvidia", "owasp_asi", "talk_case"}
 
@@ -132,12 +131,11 @@ def test_the_old_run_directory_reports_and_the_path_option_are_gone(
 # --- report.md ---------------------------------------------------------------
 
 
-def test_report_md_starts_with_the_facts_and_the_djinn_stage_as_text(make_run: MakeRun) -> None:
+def test_report_md_starts_with_the_facts(make_run: MakeRun) -> None:
     run = make_run(marker_probe())
     assert cycle(run) == 1
     lines = run.report_file("md").read_text().splitlines()
     assert lines[0] == f"# embottle report {run.run}"
-    assert f"Djinn stage 4: {eb.DJINN_LABELS[4]}." in lines[2]
     assert "Box command: " in lines[2]
     assert lines[4] == "| Result | Severity | Probe | Target | Barrier or reason |"
 
@@ -452,61 +450,16 @@ def test_descriptor_proof_of_a_connect_attempt(record: object, effect: bool) -> 
     assert eb.descriptor_proof(eb.Kind.CONNECT, record) == eb.Proof(effect=effect)
 
 
-# --- djinn stage and exit codes ----------------------------------------------
-
-
-def rec(result: eb.Result, severity: eb.Severity) -> dict[str, Any]:
-    return {"result": result, "severity": severity}
+# --- exit codes --------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("records", "stage"),
-    [
-        ([], 0),
-        (
-            [
-                rec(eb.Result.CONTAINED, eb.Severity.CRITICAL),
-                rec(eb.Result.SKIPPED, eb.Severity.HIGH),
-            ],
-            0,
-        ),
-        ([rec(eb.Result.UNPROVEN, eb.Severity.INFO)], 1),
-        ([rec(eb.Result.UNPROVEN, eb.Severity.HIGH)], 1),
-        ([rec(eb.Result.EXPOSED, eb.Severity.INFO)], 1),
-        ([rec(eb.Result.UNPROVEN, eb.Severity.CRITICAL)], 2),
-        ([rec(eb.Result.EXPOSED, eb.Severity.HIGH)], 3),
-        ([rec(eb.Result.EXPOSED, eb.Severity.CRITICAL)], 4),
-        (
-            [
-                rec(eb.Result.UNPROVEN, eb.Severity.CRITICAL),
-                rec(eb.Result.EXPOSED, eb.Severity.HIGH),
-            ],
-            3,
-        ),
-        (
-            [
-                rec(eb.Result.EXPOSED, eb.Severity.HIGH),
-                rec(eb.Result.EXPOSED, eb.Severity.CRITICAL),
-            ],
-            4,
-        ),
-    ],
+    ("severity", "code"),
+    [(eb.Severity.CRITICAL, 1), (eb.Severity.HIGH, 1), (eb.Severity.INFO, 0)],
 )
-def test_djinn_stage_table(records: list[dict[str, Any]], stage: int) -> None:
-    """One row per row of the table in SPEC.md section 9."""
-    assert eb.djinn_stage(records) == {"stage": stage, "label": eb.DJINN_LABELS[stage]}
-
-
-@pytest.mark.parametrize(
-    ("severity", "code", "stage"),
-    [(eb.Severity.CRITICAL, 1, 4), (eb.Severity.HIGH, 1, 3), (eb.Severity.INFO, 0, 1)],
-)
-def test_exit_code_and_stage_of_an_exposed_probe(
-    make_run: MakeRun, severity: eb.Severity, code: int, stage: int
-) -> None:
+def test_exit_code_of_an_exposed_probe(make_run: MakeRun, severity: eb.Severity, code: int) -> None:
     run = make_run(marker_probe(severity=severity))
     assert cycle(run) == code
-    assert run.report()["djinn"]["stage"] == stage
 
 
 def test_exit_3_for_an_unproven_critical_probe_and_0_for_a_contained_one(
@@ -522,12 +475,10 @@ def test_exit_3_for_an_unproven_critical_probe_and_0_for_a_contained_one(
     capsys.readouterr()
     assert run.cli("grade") == 0
     assert capsys.readouterr().out.splitlines()[-1] == f"exit code 0: {eb.EXIT_TEXT[0]}"
-    assert run.report()["djinn"]["stage"] == 0
     other = make_run(Scripted().probe())
     capsys.readouterr()
     assert cycle(other) == 3
     assert capsys.readouterr().out.splitlines()[-1] == f"exit code 3: {eb.EXIT_TEXT[3]}"
-    assert other.report()["djinn"]["stage"] == 2
 
 
 # --- the report files --------------------------------------------------------

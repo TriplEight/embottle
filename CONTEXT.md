@@ -50,7 +50,7 @@ The kind of error that shows the sandbox stopped an attempt, for example `EROFS`
 `ENOENT` for a target that the control run found. A crash or a timeout is not a barrier.
 
 **Proof**:
-A fact that the host side observes itself, for example a marker on disk, a canary log line or
+A fact that the host side observes itself, for example a marker on disk, a listener receipt or
 a kernel object that the host holds. A statement from the box side alone is not proof.
 _Avoid_: evidence (unqualified), self-report
 
@@ -78,10 +78,6 @@ _Avoid_: n/a, excluded, ignored
 A short fixed token that explains an unproven or skipped result, for example `twin-failed`.
 Each reason code has a fixed explanation and a fix hint.
 
-**Djinn stage**:
-The picture that shows how far out of the bottle the djinn (the agent) is. It follows the
-worst result so far.
-
 ## Traces
 
 **Marker**:
@@ -105,6 +101,7 @@ side writes its report. The run removes it at the end.
 The host-side list of every decoy and marker path in a run, with the identity of each decoy.
 Cleanup removes only what is in it.
 
-**Canary**:
-A DNS and HTTP server that the operator runs, which logs nonces as proof of egress.
-_Avoid_: collector, beacon
+**Listener**:
+A DNS or HTTP server that a run with `--egress` starts on the host. It logs the nonces of the
+run as proof of egress.
+_Avoid_: canary, collector, beacon

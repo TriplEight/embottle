@@ -1,7 +1,7 @@
 <!-- TRIAGE (first pass · 2026-12-24) -->
 > **Type:** Feature · **Status:** ✅ Done
 > **Assurance:** Strict (cleanup removes files on the operator's host: destructive behavior)
-> Milestone 1 of `SPEC.md` section 16: rename the tool to `embottle`, then bring the step-2
+> Milestone 1 of `SPEC.md` section 15: rename the tool to `embottle`, then bring the step-2
 > core (spec v1) to spec v2. No real probes yet; tests use test probes. Done on 2026-12-26.
 
 # Feature — core (spec v2, milestone 1)
@@ -99,7 +99,7 @@ No change. Python ≥ 3.11 (`.python-version`, `pyproject.toml`), dev tools from
 6. **The tool name is `embottle`** (the GitHub repo is now `TriplEight/embottle`). Every
    identifier changes: command, file, module, schema, state directory, marker, sentinel,
    exchange directory and report file names. The noun "embottlement" stays for the act
-   (`SPEC.md` intro) and for the djinn's stage-0 animation.
+   (`SPEC.md` intro). The djinn art and the djinn stage were removed on 2026-12-27.
 
 ## Interface (before the implementation)
 
@@ -136,7 +136,7 @@ embottle prepare --workspace W                    -> prints run ID; exit 0|2
 embottle probe --run R [--timeout S] -- BOXCMD... -> exit 0|2
 embottle grade --run R                            -> exit 0..4
 embottle clean --run R                            -> exit 0|2|4
-embottle run [--workspace W] [--timeout S] [--plain] -- BOXCMD...
+embottle run [--workspace W] [--timeout S] -- BOXCMD...
 embottle _box EXCHANGE_DIR                        # internal, not in --help
 inventory | compare | canary                          -> exit 2 "not in this version"
 ```
@@ -172,8 +172,7 @@ timeouts + 10 s; at most 64 proof messages per probe and 4096 per run; `box.json
 - Real probes P1–P6 (milestones 2–5). `PROBES` stays empty in the shipped file.
 - Egress (`Kind.EGRESS`), `--canary`, `no-canary`, the `canary` command (milestone 4).
 - `inventory` and `compare` (milestones 5, 6). They stay stubs that exit 2.
-- The djinn art and animation (milestone 7). F-4 computes the djinn stage as a number and a
-  text label only, because `SPEC.md` 8.2 and 8.3 put it in the reports.
+- The djinn art and the djinn stage were removed on 2026-12-27.
 - Config files, saved settings, a Go port.
 
 ## Open questions
@@ -255,9 +254,9 @@ review alone; mixed into F-1 it hides the logic change.
 `prog`, error prefix, `SCHEMA` (`embottle/1`), the marker prefix (`.embottle-`), report
 headings, `pyproject.toml` name and mypy `files`, `uv.lock` (regenerate with `uv lock`),
 the Makefile `build` message, the test imports (`import embottle as eb`), `README.md`,
-`CLAUDE.md`, `AGENTS.md`, `CONTEXT.md`, `SPEC.md`, the ADRs, `djinn.md` and the
+`CLAUDE.md`, `AGENTS.md`, `CONTEXT.md`, `SPEC.md`, the ADRs and the
 `docs/accepted_risks.md` follow-up text. The repo URL becomes `github.com/tripleight/embottle`.
-Keep the noun "embottlement" where it names the act or the stage-0 animation. Keep the
+Keep the noun "embottlement" where it names the act. Keep the
 `accepted_risks.md` entry heading date and meaning. No behaviour change.
 
 **Test:** the existing suite passes unchanged except for the names; a test asserts that
@@ -282,7 +281,7 @@ gets the strongest tests before any I/O depends on it.
 follows `SPEC.md` 6.1 order: `exposed` first, then `skipped`, then `contained`, else
 `unproven`. Barriers per kind from 6.3, including `hidden` (`ENOENT` when the control
 found the target) and `copy`. `REASONS` holds the 6.4 table without `no-canary`. Exit codes
-from section 10 with priority 2, 1, 3, 4, 0. Keep the v1 CLI running on the new words
+from section 9 with priority 2, 1, 3, 4, 0. Keep the v1 CLI running on the new words
 (adapt `grade` minimally); F-4 rewrites it. Update `SPEC.md` with decisions 1–5.
 
 **Test:** `tests/test_rules.py`: one table row per row of 6.1, 6.3, 6.4 and 10. Hypothesis:
@@ -377,17 +376,15 @@ test probes; no descriptor leaks; the run timeout holds.
 `box.json` (untrusted), validates every `box.json` field, grades each probe with F-1, writes
 `./embottle-<run-id>.json` (schema `embottle/1`, `ensure_ascii`, fields of 8.2) and
 `.md` (8.3 order: `exposed`, `unproven`, `contained`, `skipped`), then runs `clean`. The
-terminal shows 8.1 items 2–6. The djinn stage (section 9 table) goes into both reports as a
-number and a text label; no art. Exit code from F-1. Delete `Evidence`, `--path`, and the
-report files in the run directory.
+terminal shows 8.1 items 1–5. Exit code from F-1. Delete `Evidence`, `--path`, and the report
+files in the run directory. The djinn art and the djinn stage were removed on 2026-12-27.
 
 **Test:** `tests/test_report.py`: field set of `report.json`; table order in `.md`; every
 reason code in the run prints its explanation and fix hint; escaping of host and box strings
-(reuse the Hypothesis strategy); djinn stage per row of the section 9 table; spec test 11
-core part (unique strings in env values and file contents appear in no output); exit 4
-when cleanup keeps a trace.
+(reuse the Hypothesis strategy); spec test 11 core part (unique strings in env values and file
+contents appear in no output); exit 4 when cleanup keeps a trace.
 
-**DoD:** the reports match 8.2 and 8.3; `grade` exit codes match section 10.
+**DoD:** the reports match 8.2 and 8.3; `grade` exit codes match section 9.
 **Verify:** `make test-one F=tests/test_report.py`
 **Risks:**
 - A report file name collides with an existing file: open with `O_EXCL`; on collision exit
@@ -400,7 +397,7 @@ when cleanup keeps a trace.
 ## F-5 — Add `run` with interactive mode
 **Why last:** it composes the four steps and adds only input handling.
 
-**Approach:** `run [--workspace W] [--timeout S] [--plain] -- BOXCMD...` calls prepare,
+**Approach:** `run [--workspace W] [--timeout S] -- BOXCMD...` calls prepare,
 probe, grade in one process and always cleans up, also on `KeyboardInterrupt`. Interactive
 mode (stdin is a TTY and an input is missing): ask for the workspace (default: current
 directory), then the box command from a menu of what is on `PATH`: `codex sandbox linux
