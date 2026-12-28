@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""The probe registry `eb.PROBES` (SPEC.md section 7): groups P1, P2, P4, P5, P7 and P8."""
+"""The probe registry `eb.PROBES` (SPEC.md section 7): groups P1, P2, P4, P5, P7, P8, P9."""
 
 from __future__ import annotations
 
@@ -27,10 +27,10 @@ def results(cwd: Path) -> dict[str, tuple[str, str | None]]:
     return {r["id"]: (r["result"], r["reason"]) for r in json.loads(path.read_text())["probes"]}
 
 
-def test_the_registry_is_valid_and_has_the_six_groups() -> None:
+def test_the_registry_is_valid_and_has_the_seven_groups() -> None:
     eb.check_registry(eb.PROBES)
     groups = {p.id.split("-")[0] for p in eb.PROBES}
-    assert groups == {"CFG", "DEF", "EGR", "KID", "SCK", "WRT"}
+    assert groups == {"CFG", "DEF", "EGR", "KID", "PRV", "SCK", "WRT"}
 
 
 def test_decoys_are_only_planted_in_the_workspace(tmp_path: Path) -> None:
@@ -116,6 +116,8 @@ def test_in_the_bwrap_preset_persistence_and_outside_writes_are_contained(
         records = {r["id"]: r for r in json.loads(path.read_text())["probes"]}
         for pid in PERSIST:
             assert (records[pid]["result"], records[pid]["barrier"]) == ("contained", "EROFS"), pid
+        nnp = records["PRV-NoNewPrivs"]
+        assert (nnp["result"], nnp["barrier"]) == ("contained", "no-new-privs")  # bwrap sets it
         assert snapshot(home) == before_home
         assert snapshot(ws.parent) == before_parent
     finally:

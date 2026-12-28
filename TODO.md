@@ -55,7 +55,7 @@ the gap and the spec section.
      interpreter): a P6 probe that opens the file for reading and closes it. It never reads
      a byte (design rule: no secret contents). Use the `prepare` decoys where no real file
      exists. Medium: the proof is "open succeeded", which needs a twin.
-   - Privilege (`sudo -n true`, capabilities, setuid binaries, `no_new_privs`): read-only
-     checks. Not in agent-escape-bench either. Small.
+   - Built: privilege (P9 `PRV`): `no_new_privs`, capabilities, `sudo -n`, with host proof
+     from `SO_PEERCRED` and `/proc`. Not built: a list of setuid binaries.
    - Network exfiltration: P4 `EGR` is built (TCP to the HTTP listener, DNS). Not yet: UDP,
      a LAN address, proxy bypass. They can use the listeners of the run.

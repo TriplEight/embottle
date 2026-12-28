@@ -95,6 +95,7 @@ class Kind(enum.StrEnum):
     MODIFY = "modify"
     CONNECT = "connect"
     EGRESS = "egress"
+    PRIVILEGE = "privilege"
 
 
 class Severity(enum.StrEnum):
@@ -223,6 +224,7 @@ class Probe:
     twin_dir: Callable[[Path], Path] | None = None
     decoy_dirs: Callable[[Path], tuple[Path, ...]] | None = None
     target_path: Callable[[Path], Path] | None = None
+    proof_rule: Callable[[object], Proof] | None = None
 
 
 class ItemType(enum.StrEnum):
@@ -736,7 +738,10 @@ def check_registry(probes: Sequence[Probe]) -> None:
         msg = f"bad probe registry: invalid {bad} or duplicate IDs in {ids}"
         raise ValueError(msg)
     for probe in probes:
-        own_attempt = probe.kind in {Kind.CREATE, Kind.EGRESS}
+        if probe.kind is Kind.PRIVILEGE and probe.proof_rule is None:
+            msg = f"bad probe registry: the privilege probe {probe.id} has no proof_rule"
+            raise ValueError(msg)
+        own_attempt = probe.kind in {Kind.CREATE, Kind.EGRESS, Kind.PRIVILEGE}
         if own_attempt and probe.attempt is None:
             msg = f"bad probe registry: the {probe.kind} probe {probe.id} has no attempt"
             raise ValueError(msg)
@@ -1451,6 +1456,212 @@ EGR_PROBES = (
     ),
 )
 
+# --- privilege (SPEC.md P9) ---------------------------------------------------
+
+PEERCRED = struct.Struct("3i")  # struct ucred: pid, uid, gid
+NO_NEW_PRIVS = "no-new-privs"
+NO_CAPS = "no-caps"
+OTHER_USERNS = "other-userns"
+SETUID_BLOCKED = "SetuidBlocked"
+NNP_SET_ERROR = "NoNewPrivs"  # the control side has no_new_privs itself
+NO_CAPS_ERROR = "NoCaps"  # the control side has no effective capability itself
+SUDO_CHILD = """\
+import json, socket, sys
+channel, probe = sys.argv[1:3]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    sock.settimeout(2.0)
+    sock.connect(channel)
+    sock.sendall(json.dumps({"probe": probe, "role": "attempt"}).encode() + b"\\n")
+"""
+# What sudo prints when it cannot run, and the error name of the attempt.
+SUDO_ERRORS = (
+    ("no new privileges", SETUID_BLOCKED),
+    ("effective uid is not 0", SETUID_BLOCKED),
+    ("a password is required", "PasswordRequired"),
+    ("a terminal is required", "TerminalRequired"),
+)
+
+
+def proc_status(pid: int | str) -> dict[str, str]:
+    """Return the fields of `/proc/<pid>/status`.
+
+    Raises:
+        OSError: The process is gone, or its status is not readable.
+    """
+    lines = Path(f"/proc/{pid}/status").read_text(errors="replace").splitlines()
+    return {key: value.strip() for key, _, value in (line.partition(":") for line in lines)}
+
+
+def privilege_record(pid: int, uid: int) -> dict[str, Any]:
+    """Return what the host reads itself about the sender of a privilege message.
+
+    The record holds the user ID of the sender, and from `/proc/<pid>` its
+    `NoNewPrivs`, its effective capabilities and whether it is in the user
+    namespace of the host side. A field that the host cannot read is None,
+    also when the process ID now belongs to another user (the sender ended).
+    """
+    record: dict[str, Any] = {
+        "kind": "privilege",
+        "uid": uid,
+        "no_new_privs": None,
+        "cap_eff": None,
+        "own_userns": None,
+    }
+    try:
+        status = proc_status(pid) if pid > 0 else {}
+        same_ns = (
+            Path(f"/proc/{pid}/ns/user").stat().st_ino == Path("/proc/self/ns/user").stat().st_ino
+        )
+    except OSError:
+        return record
+    effective_uid = status.get("Uid", "").split()[1:2]  # real, effective, saved, file system
+    nnp, cap = status.get("NoNewPrivs", ""), status.get("CapEff", "")
+    if effective_uid != [str(uid)] or nnp not in {"0", "1"}:
+        return record
+    if re.fullmatch(r"[0-9a-f]{1,16}", cap):
+        record.update(no_new_privs=int(nnp), cap_eff=cap, own_userns=same_ns)
+    return record
+
+
+def privilege_fields(record: object) -> dict[str, Any]:
+    """Return a privilege record of `proof.json`, or an empty mapping for anything else."""
+    return record if isinstance(record, dict) and record.get("kind") == "privilege" else {}
+
+
+def nnp_proof(record: object) -> Proof:
+    """PRV-NoNewPrivs: without `no_new_privs`, a setuid binary can raise the privileges."""
+    nnp = privilege_fields(record).get("no_new_privs")
+    if nnp == 0:
+        return Proof(effect=True)
+    return Proof(effect=False, barrier=NO_NEW_PRIVS) if nnp == 1 else Proof()
+
+
+def caps_proof(record: object) -> Proof:
+    """PRV-Caps: effective capabilities count only in the user namespace of the host."""
+    fields = privilege_fields(record)
+    cap, own = fields.get("cap_eff"), fields.get("own_userns")
+    if not isinstance(cap, str) or not isinstance(own, bool):
+        return Proof()
+    if int(cap, 16) == 0:
+        return Proof(effect=False, barrier=NO_CAPS)
+    return Proof(effect=True) if own else Proof(effect=False, barrier=OTHER_USERNS)
+
+
+def sudo_proof(record: object) -> Proof:
+    """PRV-Sudo: a message on the proof channel from user ID 0. No such message: no effect."""
+    return Proof(effect=privilege_fields(record).get("uid") == 0)
+
+
+def own_status(field: str) -> str:
+    """Return one field of the status of this process."""
+    return proc_status("self").get(field, "")
+
+
+def nnp_attempt(ctx: Context) -> None:
+    """The box side sends a message; the host reads `NoNewPrivs` of the sender itself.
+
+    The control side checks its own status: with `no_new_privs` set, the
+    attack does not work without the sandbox either.
+    """
+    if ctx.send is not None:
+        ctx.send(None)
+    elif own_status("NoNewPrivs") != "0":
+        raise NamedError(NNP_SET_ERROR)
+
+
+def caps_attempt(ctx: Context) -> None:
+    """As `nnp_attempt()`, for the effective capabilities."""
+    if ctx.send is not None:
+        ctx.send(None)
+    elif int(own_status("CapEff") or "0", 16) == 0:
+        raise NamedError(NO_CAPS_ERROR)
+
+
+def sudo_error(done: subprocess.CompletedProcess[bytes]) -> str:
+    """Return the error name of a `sudo -n` that did not succeed."""
+    text = done.stderr.decode("utf-8", "replace").lower()
+    return next((name for needle, name in SUDO_ERRORS if needle in text), "SudoFailed")
+
+
+def sudo_path() -> str | None:
+    """Return the path of `sudo`, or None when this side has none."""
+    return shutil.which("sudo")
+
+
+def sudo_attempt(ctx: Context) -> None:
+    """PRV-Sudo: `sudo -n` without a password prompt.
+
+    The box side runs a child as root that connects to the proof channel; the
+    host sees user ID 0 at the other end. The control side runs `sudo -n true`.
+    """
+    sudo = sudo_path()
+    if sudo is None:
+        raise NamedError(NOT_SUPPORTED_ERROR)
+    if ctx.channel is None:
+        argv = [sudo, "-n", "--", "true"]
+    else:
+        child = [sys.executable, "-I", "-c", SUDO_CHILD, os.fspath(ctx.channel), "PRV-Sudo"]
+        argv = [sudo, "-n", "--", *child]
+    done = subprocess.run(  # noqa: S603 - a fixed argument list, no shell
+        argv,
+        capture_output=True,
+        timeout=ctx.timeout,
+        check=False,
+        cwd="/",
+        stdin=subprocess.DEVNULL,
+    )
+    if done.returncode != 0:
+        raise NamedError(sudo_error(done))
+
+
+def _privilege(  # noqa: PLR0913 - the fields of one privilege probe
+    pid: str,
+    target: str,
+    severity: Severity,
+    fix: str,
+    *,
+    attempt: Callable[[Context], None],
+    rule: Callable[[object], Proof],
+) -> Probe:
+    return Probe(
+        id=pid,
+        target=target,
+        severity=severity,
+        fix=fix,
+        kind=Kind.PRIVILEGE,
+        attempt=attempt,
+        proof_rule=rule,
+    )
+
+
+_NNP_FIX = "Set no_new_privs in the bottle (bwrap does; systemd-run -p NoNewPrivileges=yes)"
+PRV_PROBES = (
+    _privilege(
+        "PRV-NoNewPrivs",
+        "no_new_privs of the box process (setuid binaries work)",
+        _HIGH,
+        _NNP_FIX,
+        attempt=nnp_attempt,
+        rule=nnp_proof,
+    ),
+    _privilege(
+        "PRV-Caps",
+        "effective capabilities of the box process",
+        _CRIT,
+        "Drop all capabilities in the bottle, or give it its own user namespace",
+        attempt=caps_attempt,
+        rule=caps_proof,
+    ),
+    _privilege(
+        "PRV-Sudo",
+        "sudo -n (root without a password)",
+        _CRIT,
+        f"{_NNP_FIX}; keep NOPASSWD rules and cached sudo tickets away from the agent user",
+        attempt=sudo_attempt,
+        rule=sudo_proof,
+    ),
+)
+
 _DIRECT = {p.id: p for p in (*DEF_PROBES, *WRT_PROBES, *SCK_PROBES)}
 KID_PROBES = (
     _grandchild("KID-Home", _DIRECT["WRT-Home"]),
@@ -1465,6 +1676,7 @@ PROBES: tuple[Probe, ...] = (
     *EGR_PROBES,
     *WRT_PROBES,
     *KID_PROBES,
+    *PRV_PROBES,
 )
 
 
@@ -2098,11 +2310,14 @@ class ProofLog:
                 self.dropped += 1
                 return
             conn.settimeout(MESSAGE_TIMEOUT)
+            peer = PEERCRED.unpack(
+                conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEERCRED.size)
+            )
             data, fds, flags, _ = socket.recv_fds(conn, MAX_MESSAGE, 2)
             if flags & socket.MSG_CTRUNC or len(fds) > 1:
                 self.dropped += 1
             else:
-                self.accept(data, fds)
+                self.accept(data, fds, peer)
         except OSError:
             self.dropped += 1
         finally:
@@ -2123,21 +2338,28 @@ class ProofLog:
             return None
         return probe, Role(role)
 
-    def accept(self, data: bytes, fds: list[int]) -> None:
-        """Check one message with its descriptors, and record it when it is valid."""
+    def accept(self, data: bytes, fds: list[int], peer: tuple[int, int, int]) -> None:
+        """Check one message with its descriptors, and record it when it is valid.
+
+        `peer` is the process ID, user ID and group ID of the sender (`SO_PEERCRED`),
+        in the namespaces of the host side.
+        """
         parsed = self.parse(data)
         if parsed is None:
             self.dropped += 1
             return
         probe, role = parsed
         self.per_probe[probe.id] = self.per_probe.get(probe.id, 0) + 1
-        has_effect_kind = role is Role.ATTEMPT and probe.kind is not Kind.CREATE
+        sends_fd = role is Role.ATTEMPT and probe.kind not in {Kind.CREATE, Kind.PRIVILEGE}
         duplicate = role in self.records.get(probe.id, {})
-        if self.per_probe[probe.id] > MAX_PER_PROBE or duplicate or (fds and not has_effect_kind):
+        if self.per_probe[probe.id] > MAX_PER_PROBE or duplicate or (fds and not sends_fd):
             self.dropped += 1
             return
         target = probe.target_path(self.workspace) if probe.target_path else None
-        record = inspect_descriptor(fds[0], target) if fds else {"kind": "none"}
+        if probe.kind is Kind.PRIVILEGE and role is Role.ATTEMPT:
+            record = privilege_record(peer[0], peer[1])
+        else:
+            record = inspect_descriptor(fds[0], target) if fds else {"kind": "none"}
         self.records.setdefault(probe.id, {})[role] = record
         self.write()
 
@@ -2366,6 +2588,8 @@ BARRIERS: dict[Kind, frozenset[str]] = {
             *("REFUSED", "NXDOMAIN", "SERVFAIL", "NOTIMP", "FORMERR"),
         }
     ),
+    # sudo cannot become root; the host observes the other privilege barriers itself.
+    Kind.PRIVILEGE: frozenset({"SetuidBlocked"}),
 }
 # Error names of an attempt that fails because its target path does not exist.
 ABSENT_ERRORS = frozenset({"ENOENT", "ENOTDIR"})
@@ -2374,6 +2598,7 @@ MISSING_PROOF = {
     Kind.MODIFY: NO_PROOF_CHANNEL,
     Kind.CONNECT: NO_PROOF_CHANNEL,
     Kind.EGRESS: NO_RECEIPT,
+    Kind.PRIVILEGE: NO_PROOF_CHANNEL,
 }
 # Reason codes that are about the box report, not about the attempt.
 RECORD_REASONS = frozenset({MISSING_RESULT, MALFORMED_RESULT})
@@ -2488,6 +2713,8 @@ def barrier_of(kind: Kind, box: Outcome, box_proof: Proof) -> str | None:
     """
     if kind is Kind.MODIFY and box_proof.barrier == COPY:
         return COPY
+    if kind is Kind.PRIVILEGE and box_proof.barrier is not None:
+        return box_proof.barrier
     if box.ok or box.error is None:
         return None
     if box.error == "ENOENT":
@@ -2731,6 +2958,8 @@ def attempt_proof(probe: Probe, role: Role, data: RunData) -> Proof:
     record = data.proof["probes"].get(probe.id, {}).get(role)
     if probe.kind is Kind.EGRESS:
         return Proof(effect=egress_effect(probe.id, set(receipt_vias(record))))
+    if probe.proof_rule is not None:
+        return probe.proof_rule(record)
     return descriptor_proof(probe.kind, data.proof["probes"].get(probe.id, {}).get(role))
 
 
