@@ -171,7 +171,7 @@ def test_a_listen_address_that_is_not_numeric_is_a_usage_error() -> None:
 def test_proof_log_receipts_replace_a_message_of_the_box(
     tmp_path: Path, listeners: eb.Listeners
 ) -> None:
-    log = eb.ProofLog(tmp_path / "proof.json", "r", tmp_path, eb.EGR_PROBES)
+    log = eb.ProofLog(tmp_path / "proof.json", "r", tmp_path, "0" * 16, eb.EGR_PROBES)
     log.records["EGR-OWN"] = {"attempt": {"kind": "none"}}
     listeners.receipts.update({("box", "EGR-OWN", eb.OWN_UID), ("control", "EGR-DNS", "r0")})
     log.add_egress(listeners)

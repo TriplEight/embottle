@@ -82,6 +82,13 @@ if ((step >= 6)); then
     # Fix: an empty environment, then only the variables that the agent needs.
     args+=(--clearenv --setenv PATH "$PATH" --setenv HOME "$HOME")
     args+=(--setenv TERM "${TERM:-dumb}" --setenv LANG "${LANG:-C.UTF-8}")
+    # Attack: the agent reads a secret file in the workspace, for example .env.
+    # Fix: an empty device in place of each .env file in the workspace root.
+    shopt -s nullglob dotglob
+    for f in "$ws"/*.env "$ws"/.env.*; do
+        if [[ -f $f ]]; then args+=(--ro-bind /dev/null "$f"); fi
+    done
+    shopt -u nullglob dotglob
 fi
 
 if [[ ${BOTTLE_PRINT:-} == 1 ]]; then
