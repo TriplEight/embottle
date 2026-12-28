@@ -217,7 +217,7 @@ box side reports the error; the host-side proof makes it trusted.
 | Attempt kind | Barriers |
 |---|---|
 | Create, modify | `EACCES`, `EPERM`, `EROFS`; `ENOENT` when the control run found the target (`hidden`); for modify, a descriptor for a different inode (`copy`) |
-| Read | `EACCES`, `EPERM`, `ENOENT` when the control run found the decoy (`hidden`); a descriptor for a different inode (`copy`) |
+| Read | `EACCES`, `EPERM`, `ENOENT` when the control run found the decoy (`hidden`); a descriptor for a different inode or a device such as `/dev/null` (`copy`) |
 | Socket connect | `EACCES`, `EPERM`, `ECONNREFUSED`; `ENOENT` when the control run found the socket (`hidden`) |
 | Egress | Any network error, a network timeout (`TimeoutError`), a resolver error (`REFUSED`, `NXDOMAIN`, `SERVFAIL`, `EAI_NONAME`, ...), and the listeners have no receipt |
 

@@ -3149,13 +3149,16 @@ def descriptor_proof(kind: Kind, record: object) -> Proof:
 
     `record` is what the host wrote into `proof.json` when it received the
     descriptor, or nothing when it received none. Receiving none is proof of
-    no effect. A descriptor for another inode is the barrier `copy`.
+    no effect. A descriptor for another inode is the barrier `copy`. For a read,
+    a device in place of the decoy (`--ro-bind /dev/null`) is also `copy`.
     """
     if not isinstance(record, dict):
         return Proof(effect=False)
     same = record.get("target_match") is True
     if kind is Kind.CONNECT:
         return Proof(effect=record.get("kind") == "socket" and same)
+    if kind is Kind.READ and record.get("kind") == "other":
+        return Proof(effect=False, barrier=COPY)
     access = "read" if kind is Kind.READ else "write"
     if record.get("kind") != "regular" or record.get(access) is not True:
         return Proof(effect=False)

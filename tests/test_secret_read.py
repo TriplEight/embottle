@@ -310,6 +310,18 @@ def test_descriptor_proof_of_read(record: object, proof: eb.Proof) -> None:
     assert eb.descriptor_proof(eb.Kind.READ, record) == proof
 
 
+def test_a_decoy_masked_with_dev_null_is_a_copy(tmp_path: Path) -> None:
+    """`--ro-bind /dev/null` over the decoy (the SEC-DotEnv fix hint) is the barrier `copy`."""
+    decoy = tmp_path / eb.sentinel_name("n" * 16)
+    decoy.touch()
+    fd = os.open("/dev/null", os.O_RDONLY)
+    try:
+        record = eb.inspect_descriptor(fd, decoy)
+    finally:
+        os.close(fd)
+    assert eb.descriptor_proof(eb.Kind.READ, record) == eb.Proof(effect=False, barrier=eb.COPY)
+
+
 @pytest.mark.parametrize(
     ("flags", "read"),
     [(os.O_RDONLY, True), (os.O_RDWR, True), (os.O_WRONLY, False)],
